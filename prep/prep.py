@@ -293,6 +293,24 @@ FF_HEAD = ["ffmpeg", "-hide_banner", "-nostdin", "-y", "-loglevel", "error"]
 NO_META = ["-map_metadata", "-1", "-map_chapters", "-1"]
 
 
+def video_chain(src_label, shift, cfg, fps):
+    """The filters every video track starts from: t=0 shift, deinterlace,
+    size, square pixels, the output frame rate, 4:2:0."""
+    h = int(cfg["height"])
+    fps_s = "%d/%d" % (fps.numerator, fps.denominator)
+    # "height" caps the short side, so upright phone videos and YouTube
+    # Shorts get 480 x 852, not 270 x 480 (same pixels as a wide video):
+    # out_h = min(ih * m, H) / m with m = min(dar, 1); out_w = out_h * dar
+    oh = "min(ih*min(dar\\,1)\\,%d)/min(dar\\,1)" % h
+    return ("[%s]setpts=%s,yadif=deint=interlaced,"
+            "scale=w='trunc(%s*dar/2)*2':h='trunc(%s/2)*2':flags=bicubic,"
+            "setsar=1,fps=fps=%s:start_time=0,format=yuv420p" % (src_label, shift, oh, oh, fps_s))
+
+
+def keyframe_interval(cfg, fps):
+    return max(1, int(round(float(fps) * float(cfg["keyframeSeconds"]))))
+
+
 def build_ffmpeg_jobs(src, info, cfg, fps, tmp, duration):
     """The ffmpeg runs that make every video track and every audio format,
     all aligned to start at t=0, run side by side by run_encode():
@@ -328,17 +346,9 @@ def build_ffmpeg_jobs(src, info, cfg, fps, tmp, duration):
     offset = start(vstreams[0].get("start_time")) - start(info.get("format", {}).get("start_time"))
     shift = "PTS-%.6f/TB" % offset
 
-    h = int(cfg["height"])
     tracks = cfg["videoTracks"]
-    fps_s = "%d/%d" % (fps.numerator, fps.denominator)
-    # "height" caps the short side, so upright phone videos and YouTube
-    # Shorts get 480 x 852, not 270 x 480 (same pixels as a wide video):
-    # out_h = min(ih * m, H) / m with m = min(dar, 1); out_w = out_h * dar
-    oh = "min(ih*min(dar\\,1)\\,%d)/min(dar\\,1)" % h
-    chain = ("[0:%d]setpts=%s,yadif=deint=interlaced,"
-             "scale=w='trunc(%s*dar/2)*2':h='trunc(%s/2)*2':flags=bicubic,"
-             "setsar=1,fps=fps=%s:start_time=0,format=yuv420p" % (vi, shift, oh, oh, fps_s))
-    gop = max(1, int(round(float(fps) * float(cfg["keyframeSeconds"]))))
+    chain = video_chain("0:%d" % vi, shift, cfg, fps)
+    gop = keyframe_interval(cfg, fps)
     outputs = {kind: os.path.join(tmp, "%s.mkv" % kind) for kind in tracks}
 
     def encode(kind):

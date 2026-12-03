@@ -15,7 +15,8 @@ presentation order).
 
 `Segmenter` accepts frames one at a time and cuts a new segment at the first
 keyframe at or after each segment boundary. It works the same for a finished
-file (prep.py) and for a growing live stream (a future live.py).
+file (prep.py) and for video that is still being converted (add/ytplay.py,
+YouTube videos played while they convert).
 """
 
 import base64
@@ -132,24 +133,62 @@ def _packet_bytes(pkt):
     return pkt.to_bytes() if hasattr(pkt, "to_bytes") else bytes(pkt)
 
 
-def packetize(src_path, out_dir, kind, fps, seg_seconds, log=print):
-    """Reads one encoded video stream from src_path (Matroska) and writes CVS1
-    segments into out_dir. Returns the track dict for manifest.json.
+def track_info(kind, extradata, width, height, fps, seg_seconds):
+    """The manifest fields of a track that do not depend on its segments."""
+    if kind == "h264":
+        codec = h264_codec_string(extradata)
+        description = base64.b64encode(extradata).decode("ascii")
+        backend = "webcodecs"
+    elif kind == "vp9":
+        codec, description, backend = vp9_codec_string(width, height, fps), None, "webcodecs"
+    elif kind == "vp8":
+        codec, description, backend = "vp8", None, "webcodecs"
+    elif kind == "mpeg1":
+        codec, description, backend = "mpeg1video", None, "mpeg1"
+    else:
+        raise ValueError("unknown track kind %r" % kind)
+    return {
+        "kind": kind,
+        "backend": backend,
+        "codec": codec,
+        "description": description,
+        "width": width,
+        "height": height,
+        "fps": float(fps),
+        "fpsFraction": "%d/%d" % (fps.numerator, fps.denominator),
+        "segmentDuration": seg_seconds,
+    }
 
+
+def packetize(src, out_dir, kind, fps, seg_seconds, log=print, fmt=None, on_segment=None):
+    """Reads one encoded video stream (Matroska) and writes CVS1 segments into
+    out_dir. Returns the track dict for manifest.json.
+
+    src:  a file path, or a readable pipe (an encoder still running: then
+          segments are written as the frames arrive)
     kind: "h264" | "vp9" | "vp8" | "mpeg1"
     fps:  Fraction, the constant output frame rate the encoder was given.
+    on_segment(track): called after every finished segment with the track
+          so far (for a video that is played while it converts)
     """
     import av  # imported lazily so `--help` works without PyAV
 
     fps = Fraction(fps)
     os.makedirs(out_dir, exist_ok=True)
-    seg = Segmenter(out_dir, seg_seconds)
+    info = {}
 
-    with av.open(src_path) as container:
+    def track(segments):
+        frames = sum(x["frames"] for x in segments)
+        return dict(info, frames=frames, duration=round(frames / float(fps), 6), segments=list(segments))
+
+    seg = Segmenter(out_dir, seg_seconds,
+                    on_segment=(lambda _s: on_segment(track(seg.segments))) if on_segment else None)
+
+    with av.open(src, format=fmt) as container:
         stream = container.streams.video[0]
         cc = stream.codec_context
-        width, height = cc.width, cc.height
         extradata = bytes(cc.extradata) if cc.extradata else b""
+        info.update(track_info(kind, extradata, cc.width, cc.height, fps, seg_seconds))
         tb = stream.time_base
 
         n = 0
@@ -176,34 +215,7 @@ def packetize(src_path, out_dir, kind, fps, seg_seconds, log=print):
         segments = seg.finish()
 
     if n == 0:
-        raise ValueError("no video frames in %s" % src_path)
+        raise ValueError("no video frames in %s" % (src if isinstance(src, str) else "the encoder output"))
     if worst_skew > 0.05:
         log("  warning: container timestamps drift %.3fs from constant %s fps" % (worst_skew, fps))
-
-    if kind == "h264":
-        codec = h264_codec_string(extradata)
-        description = base64.b64encode(extradata).decode("ascii")
-        backend = "webcodecs"
-    elif kind == "vp9":
-        codec, description, backend = vp9_codec_string(width, height, fps), None, "webcodecs"
-    elif kind == "vp8":
-        codec, description, backend = "vp8", None, "webcodecs"
-    elif kind == "mpeg1":
-        codec, description, backend = "mpeg1video", None, "mpeg1"
-    else:
-        raise ValueError("unknown track kind %r" % kind)
-
-    return {
-        "kind": kind,
-        "backend": backend,
-        "codec": codec,
-        "description": description,
-        "width": width,
-        "height": height,
-        "fps": float(fps),
-        "fpsFraction": "%d/%d" % (fps.numerator, fps.denominator),
-        "frames": n,
-        "duration": round(n / float(fps), 6),
-        "segmentDuration": seg_seconds,
-        "segments": segments,
-    }
+    return track(segments)

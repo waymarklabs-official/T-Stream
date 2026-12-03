@@ -1,0 +1,478 @@
+#!/usr/bin/env python3
+"""Integration test for the toy's YouTube tab (add/ytplay.py via addserver.py).
+
+A fake yt-dlp serves a Home feed, Subscriptions, search results and two
+"YouTube videos": a frame-counter picture (H.264, fragmented MP4 like
+YouTube's own) and a beeping sound (Opus in WebM), each delivered slowly like
+a real download. Checks that a tapped video becomes playable while it is
+still converting, that every frame and beep of the result is right, the
+sound formats, the cache, cancelling, errors and sign-in.
+
+    tools/test_yt.py [--keep]          (needs ffmpeg and PyAV)
+    tools/test_yt.py --setup ROOT      (only make the root: tools/e2e-add.sh --yt)
+"""
+
+import glob
+import json
+import os
+import shutil
+import socket
+import subprocess
+import sys
+import tempfile
+import time
+
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(REPO, "tools"))
+sys.path.insert(0, os.path.join(REPO, "prep"))
+import check_prep  # noqa: E402
+import make_test_media  # noqa: E402
+import test_add  # noqa: E402
+
+SECONDS = 24
+FAKE_YTDLP = r'''#!/usr/bin/env python3
+import json, os, re, shutil, sys, time
+args = sys.argv[1:]
+root = os.environ["FAKE_ROOT"]
+media = os.path.join(root, "fake-media")
+with open(os.path.join(root, "ytdlp-calls.log"), "a") as f:
+    f.write(json.dumps(args) + "\n")
+url = args[args.index("--") + 1] if "--" in args else ""
+def entry(i, title, **kw):
+    return dict({"id": i, "title": title, "duration": 24, "channel": "Fake Kids"}, **kw)
+def offline():  # set by the test: the Pi has no internet (the car hotspot)
+    try:
+        return open(os.path.join(root, "offline")).read() == "1"
+    except OSError:
+        return False
+if "--flat-playlist" in args:
+    if offline():
+        sys.stderr.write("ERROR: [youtube:tab] Unable to download webpage: <urlopen error [Errno -3] Temporary "
+                         "failure in name resolution> (caused by URLError)\n")
+        sys.exit(1)
+    if url in (":ytrec", ":ytsubs"):
+        if "--cookies" not in args:
+            sys.stderr.write("ERROR: [youtube:tab] recommended: This page needs you to sign in\n"); sys.exit(1)
+        jar = open(args[args.index("--cookies") + 1]).read()
+        assert "SAPISID" in jar
+        if "EXPIRED" in jar:
+            sys.stderr.write("WARNING: [youtube] The provided YouTube account cookies are no longer valid. They "
+                             "have likely been rotated in the browser as a security measure.\n"
+                             "ERROR: [youtube:recommended] recommended: Login details are needed to download this "
+                             "content. Use --cookies-from-browser or --cookies for the authentication.\n")
+            sys.exit(1)
+        ents = [entry("countvideo1", "Counting Song"), entry("countvideo2", "Counting Song 2"),
+                entry("livestream1", "Live Now", live_status="is_live")]
+        if url == ":ytsubs":
+            ents = ents[:1]
+    elif url.startswith("ytsearch"):
+        q = url.split(":", 1)[1]
+        ents = [entry("countvideo2", "Result for " + q), entry("livevideo01", "Live result", is_live=True)]
+    else:
+        sys.exit(2)
+    print(json.dumps({"title": url, "entries": ents})); sys.exit(0)
+if "--load-info-json" in args:
+    info = json.load(open(args[args.index("--load-info-json") + 1]))
+    fid = args[args.index("-f") + 1]
+    fmt = [f for f in info["requested_formats"] if f["format_id"] == fid][0]
+    out = args[args.index("-o") + 1].replace("%(ext)s", fmt["ext"])
+    src = os.path.join(media, fmt["file"])
+    def speed():  # bytes per second, set by the test while it runs
+        try:
+            return float(open(os.path.join(root, "speed")).read())
+        except (OSError, ValueError):
+            return 400000.0
+    with open(src, "rb") as s, open(out, "wb") as d:
+        while True:
+            b = s.read(32768)
+            if not b:
+                break
+            d.write(b); d.flush()
+            time.sleep(len(b) / speed())
+    sys.exit(0)
+if "-J" in args:
+    vid = re.search(r"v=([\w-]{11})", url).group(1)
+    if vid == "privatevid0":
+        sys.stderr.write("ERROR: [youtube] privatevid0: Private video. Sign in if you've been granted access\n")
+        sys.exit(1)
+    if vid in ("livevideo01", "livestream1"):
+        print(json.dumps({"id": vid, "title": "Live", "is_live": True, "duration": None})); sys.exit(0)
+    sort = args[args.index("-S") + 1]
+    audio = {"fid": "251", "ext": "webm", "acodec": "opus", "file": "audio.webm"}
+    if "acodec:aac" in sort:
+        audio = {"fid": "140", "ext": "m4a", "acodec": "mp4a.40.2", "file": "audio.m4a"}
+    info = {"id": vid, "title": "Counting Song" if vid == "countvideo1" else "Counting: Song 2", "duration": 24,
+            "requested_formats": [
+                {"format_id": "135", "ext": "mp4", "vcodec": "avc1.4d401e", "acodec": "none", "fps": 30,
+                 "height": 480, "width": 854, "filesize": os.path.getsize(os.path.join(media, "video.mp4")),
+                 "file": "video.mp4"},
+                {"format_id": audio["fid"], "ext": audio["ext"], "vcodec": "none", "acodec": audio["acodec"],
+                 "filesize": os.path.getsize(os.path.join(media, audio["file"])), "file": audio["file"]}]}
+    print(json.dumps(info)); sys.exit(0)
+sys.exit(3)
+'''
+
+PASS, FAIL = test_add.PASS, test_add.FAIL
+check = test_add.check
+Client = test_add.Client
+wait_for = test_add.wait_for
+
+
+def make_media(d):
+    """YouTube-like files: picture and sound apart, the picture as fragmented
+    MP4 with B-frames and 2 s keyframes."""
+    os.makedirs(d, exist_ok=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i",
+                    "testsrc2=size=854x480:rate=30:duration=%d" % SECONDS, "-vf", make_test_media.pattern_filter(),
+                    "-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-bf", "2", "-pix_fmt", "yuv420p",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-an",
+                    os.path.join(d, "video.mp4")], check=True)
+    subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=1:duration=1",
+                    "-frames:v", "1", os.path.join(d, "thumb.jpg")], check=True)
+    for name, codec in (("audio.webm", ["-c:a", "libopus", "-b:a", "96k"]),
+                        ("audio.m4a", ["-c:a", "aac", "-b:a", "128k"])):
+        subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", make_test_media.BEEPS % SECONDS]
+                       + codec + [os.path.join(d, name)], check=True)
+
+
+def check_item(c, root, key, kind, audio_ext):
+    """Every frame shows its own number and every beep is on a whole second."""
+    item = os.path.join(root, "site", "media", "yt", key)
+    m = json.load(open(os.path.join(item, "manifest.json")))
+    t = m["tracks"][0]
+    check("%s: finished, %d frames, %s" % (key, SECONDS * 30, kind),
+          not m["growing"] and t["frames"] == SECONDS * 30 and t["kind"] == kind, (m["growing"], t["frames"]))
+    wrong, n = 0, 0
+    for n, gray in enumerate(check_prep.decode_track(item, t)):
+        scale = gray.shape[0] / 480.0
+        if check_prep.read_pattern(gray, scale, 12, 60, 50) != n:
+            wrong += 1
+    check("%s: every frame is the right one" % key, n + 1 == SECONDS * 30 and wrong == 0, (n + 1, wrong))
+    a = m["audio"][0]
+    check("%s: sound kept as %s" % (key, audio_ext), a["src"].endswith(audio_ext), a)
+    onsets = check_prep.beep_onsets(os.path.join(item, a["src"]))
+    worst = max(abs(x - round(x)) for x in onsets) if onsets else 9
+    check("%s: beeps on whole seconds (worst %.1f ms)" % (key, worst * 1000), len(onsets) >= SECONDS - 1
+          and worst < 0.03, onsets[:5])
+    return m
+
+
+def set_speed(root, bytes_per_second):
+    with open(os.path.join(root, "speed"), "w") as f:
+        f.write(str(bytes_per_second))
+
+
+def set_offline(root, on):
+    with open(os.path.join(root, "offline"), "w") as f:
+        f.write("1" if on else "0")
+
+
+def run(port, root):
+    toy = Client(port, ip="192.168.1.77")
+    toy.cookie = None
+
+    print("toy API")
+    st, j, _ = toy.req("GET", "/yt/api/info", raw=True)
+    check("info: enabled, not signed in", st == 200 and j == {"enabled": True, "signedIn": False}, (st, j))
+    st, j, _ = toy.req("GET", "/yt/api/feed/home", raw=True)
+    check("Home feed before sign-in -> says where to sign in", st == 403 and "Sign in" in j.get("error", ""), (st, j))
+    st, j, _ = Client(port, ip="8.8.8.8").req("GET", "/yt/api/info", raw=True)
+    check("internet address refused", st == 403, st)
+
+    print("sign-in (add page, PIN)")
+    parent = Client(port)
+    pin = open(os.path.join(root, "state", "add-pin.txt")).read().strip()
+    parent.post("/add/api/login", {"pin": pin})
+    st, j, _ = parent.req("POST", "/add/api/youtube-cookies", b"just some text")
+    check("not a cookies file -> explained", st == 400 and "cookies.txt" in j.get("error", ""), (st, j))
+    st, j, _ = parent.req("POST", "/add/api/youtube-cookies",
+                          b"# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tPREF\tf6=40000000\n")
+    check("signed-out cookies -> explained", st == 400 and "signed in" in j.get("error", ""), (st, j))
+    st, j, _ = parent.req("POST", "/add/api/youtube-cookies",
+                          b"\xef\xbb\xbf# HTTP Cookie File\r\n#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t0\t__Secure-3PSID\tx\r\n")
+    check("sign-in cookies marked #HttpOnly_ (Windows line ends, BOM) accepted", st == 200, (st, j))
+    jar = ("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tabc/def\n"
+           ".youtube.com\tTRUE\t/\tTRUE\t1893456000\t__Secure-3PSID\txyz\n")
+    st, j, _ = parent.req("POST", "/add/api/youtube-cookies", jar.encode())
+    check("cookies saved", st == 200 and j.get("ok"), (st, j))
+    check("cookies file private", oct(os.stat(os.path.join(root, "state", "youtube-cookies.txt")).st_mode & 0o777)
+          == "0o600")
+    st, s, _ = parent.get("/add/api/state")
+    check("add page shows signed in", s.get("youtube", {}).get("signedIn") is True, s.get("youtube"))
+    st, j, _ = toy.req("GET", "/yt/api/feed/home", raw=True)
+    ids = [i["id"] for i in j.get("items", [])]
+    check("Home feed (live stream left out)", st == 200 and ids == ["countvideo1", "countvideo2"], (st, j))
+    check("items carry a thumbnail on the Pi", j["items"][0]["thumb"] == "yt/api/thumb/countvideo1.jpg")
+    st, j, _ = toy.req("GET", "/yt/api/feed/subs", raw=True)
+    check("Subscriptions", st == 200 and [i["id"] for i in j["items"]] == ["countvideo1"], (st, j))
+    st, j, _ = toy.req("GET", "/yt/api/search?q=" + "bus%20song", raw=True)
+    check("search", st == 200 and [i["title"] for i in j["items"]] == ["Result for bus song"], (st, j))
+    calls = [json.loads(line) for line in open(os.path.join(root, "ytdlp-calls.log"))]
+    check("search runs as ytsearch, after --", any(c[c.index("--") + 1].startswith("ytsearch48:bus song")
+                                                   for c in calls if "--" in c), calls[-1])
+    jars = [c[c.index("--cookies") + 1] for c in calls if "--cookies" in c]
+    check("yt-dlp gets a copy of the cookies, removed after", jars and not any(os.path.exists(p) for p in jars)
+          and os.path.join(root, "state") not in jars[0], jars)
+    n = len(calls)
+    toy.req("GET", "/yt/api/feed/home", raw=True)
+    check("feed cached (no second yt-dlp run)", len(open(os.path.join(root, "ytdlp-calls.log")).readlines()) == n)
+
+    os.makedirs(os.path.join(root, "state", "yt-thumbs"), exist_ok=True)
+    with open(os.path.join(root, "state", "yt-thumbs", "countvideo1.jpg"), "wb") as f:
+        f.write(b"\xff\xd8fakejpeg")
+    st, _, r = toy.req("GET", "/yt/api/thumb/countvideo1.jpg", raw=True)
+    check("thumbnail served by the Pi", st == 200 and r.getheader("Content-Type") == "image/jpeg", st)
+    st, _, _ = toy.req("GET", "/yt/api/thumb/../../x.jpg", raw=True)
+    check("bad thumbnail id -> 404", st == 404, st)
+
+    print("play while converting (MPEG-1, Opus sound in Ogg)")
+    body = {"id": "countvideo1", "kind": "mpeg1", "audio": ["opus", "mp4", "mp3"]}
+    st, j, _ = toy.req("POST", "/yt/api/play", body, raw=True)
+    check("play needs the page's header", st == 403, st)
+    st, j, _ = toy.req("POST", "/yt/api/play", body)
+    check("play starts", st == 200 and j.get("state") in ("starting", "downloading"), (st, j))
+    states, ready_seen = [], None
+    end = time.time() + 120
+    while time.time() < end:
+        _, s, _ = toy.get("/yt/api/play/mpeg1/countvideo1")
+        if not states or states[-1] != s["state"]:
+            states.append(s["state"])
+        if s["state"] == "ready" and ready_seen is None:
+            m = json.load(open(os.path.join(root, "site", "media", "yt", "mpeg1", "countvideo1", "manifest.json")))
+            ready_seen = (m["growing"], len(m["tracks"][0]["segments"]), s.get("manifest"))
+        if s["state"] == "failed":
+            break
+        m_path = os.path.join(root, "site", "media", "yt", "mpeg1", "countvideo1", "manifest.json")
+        if ready_seen and os.path.exists(m_path) and not json.load(open(m_path))["growing"]:
+            break
+        time.sleep(0.2)
+    check("states: downloading -> ready", "downloading" in states and "ready" in states, states)
+    check("ready while still growing, with sound and >= 2 segments",
+          ready_seen and ready_seen[0] is True and 2 <= ready_seen[1] < SECONDS // 4, ready_seen)
+    check("manifest URL for the toy", ready_seen and ready_seen[2].startswith("media/yt/mpeg1/countvideo1/manifest.json?v="),
+          ready_seen)
+    check_item(toy, root, "mpeg1/countvideo1", "mpeg1", ".opus")
+    st, j, _ = toy.req("POST", "/yt/api/play", body)
+    check("tapped again -> ready at once from the cache", j.get("state") == "ready", j)
+
+    print("H.264 for WebCodecs toys, AAC sound")
+    set_speed(root, 4000000)
+    body = {"id": "countvideo2", "kind": "h264", "audio": ["mp4", "mp3"]}
+    toy.req("POST", "/yt/api/play", body)
+    done = wait_for(lambda: not json.load(open(os.path.join(root, "site", "media", "yt", "h264", "countvideo2",
+                                                             "manifest.json")))["growing"]
+                    if os.path.exists(os.path.join(root, "site", "media", "yt", "h264", "countvideo2",
+                                                   "manifest.json")) else False, 120)
+    check("H.264 build finished", done)
+    m = check_item(toy, root, "h264/countvideo2", "h264", ".m4a")
+    check("H.264 track for WebCodecs", m["tracks"][0]["codec"].startswith("avc1.") and m["tracks"][0]["description"])
+
+    print("MP3 when the toy plays nothing else")
+    toy.req("POST", "/yt/api/play", {"id": "countvideo2", "kind": "mpeg1", "audio": ["mp3"]})
+    wait_for(lambda: toy.get("/yt/api/play/mpeg1/countvideo2")[1].get("state") in ("ready", "failed")
+             and not json.load(open(os.path.join(root, "site", "media", "yt", "mpeg1", "countvideo2",
+                                                  "manifest.json")))["growing"], 120)
+    check_item(toy, root, "mpeg1/countvideo2", "mpeg1", ".mp3")
+
+    print("errors and cancelling")
+    _, j, _ = toy.req("POST", "/yt/api/play", {"id": "privatevid0", "kind": "mpeg1", "audio": ["mp3"]})
+    f = wait_for(lambda: toy.get("/yt/api/play/mpeg1/privatevid0")[1].get("state") == "failed"
+                 and toy.get("/yt/api/play/mpeg1/privatevid0")[1], 30)
+    check("private video -> plain reason", f and f.get("error") == "This video is private.", f)
+    _, j, _ = toy.req("POST", "/yt/api/play", {"id": "livevideo01", "kind": "mpeg1", "audio": ["mp3"]})
+    f = wait_for(lambda: toy.get("/yt/api/play/mpeg1/livevideo01")[1].get("state") == "failed"
+                 and toy.get("/yt/api/play/mpeg1/livevideo01")[1], 30)
+    check("live stream -> not yet", f and "Live" in f.get("error", ""), f)
+    set_speed(root, 50000)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo6", "kind": "h264", "audio": ["opus"]})
+    wait_for(lambda: toy.get("/yt/api/play/h264/countvideo6")[1].get("state") == "downloading", 30)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo2", "kind": "h264", "audio": ["mp4"]})  # cached: instant
+    _, s, _ = toy.get("/yt/api/play/h264/countvideo6")
+    check("a cached video doesn't stop the one converting", s.get("state") in ("downloading", "converting", "ready"),
+          s)
+    set_speed(root, 4000000)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo3", "kind": "mpeg1", "audio": ["opus"]})
+    gone = wait_for(lambda: not os.path.exists(os.path.join(root, "site", "media", "yt", "h264", "countvideo6")), 15)
+    check("a new video stops the unfinished one and removes its files", gone)
+    leftovers = [p for p in glob.glob(os.path.join(root, "source", ".incoming", ".yt", "*"))
+                 if "h264-countvideo6" in p]
+    check("no downloads left behind", not leftovers, leftovers)
+    _, s, _ = toy.get("/yt/api/play/h264/countvideo6")
+    check("the stopped one reports nothing", s.get("state") == "none", s)
+    done = wait_for(lambda: toy.get("/yt/api/play/mpeg1/countvideo3")[1].get("state") == "ready"
+                    and not json.load(open(os.path.join(root, "site", "media", "yt", "mpeg1", "countvideo3",
+                                                        "manifest.json")))["growing"], 120)
+    check("and the new one finishes", done)
+    cache = json.load(open(os.path.join(root, "state", "yt-cache.json")))
+    check("cache lists the finished videos", sorted(cache) == ["h264/countvideo2", "mpeg1/countvideo1",
+                                                                "mpeg1/countvideo2", "mpeg1/countvideo3"],
+          sorted(cache))
+
+    print("quick taps: A, B, A")
+    set_speed(root, 100000)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo4", "kind": "h264", "audio": ["opus"]})
+    wait_for(lambda: toy.get("/yt/api/play/h264/countvideo4")[1].get("state") == "downloading", 30)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo5", "kind": "h264", "audio": ["opus"]})
+    time.sleep(0.3)
+    set_speed(root, 4000000)
+    toy.req("POST", "/yt/api/play", {"id": "countvideo4", "kind": "h264", "audio": ["opus"]})
+    a_dir = os.path.join(root, "site", "media", "yt", "h264", "countvideo4")
+    done = wait_for(lambda: os.path.exists(os.path.join(a_dir, "manifest.json"))
+                    and not json.load(open(os.path.join(a_dir, "manifest.json")))["growing"], 120)
+    check("A tapped again finishes", done)
+    time.sleep(1)
+    m = json.load(open(os.path.join(a_dir, "manifest.json")))
+    check("only the last build's files remain", sorted(os.listdir(a_dir)) == sorted(["manifest.json", m["v"]]),
+          os.listdir(a_dir))
+    check("B's files are gone", not os.path.exists(os.path.join(root, "site", "media", "yt", "h264",
+                                                                "countvideo5")))
+    check_item(toy, root, "h264/countvideo4", "h264", ".opus")
+
+    print("watched (plays without internet)")
+    _, j, _ = toy.get("/yt/api/watched?kind=mpeg1&audio=opus,mp3")
+    ids = [i["id"] for i in j.get("items", [])]
+    check("MPEG-1 toy: the MPEG-1 copies, last watched first", ids[:1] == ["countvideo3"] and
+          set(ids) == {"countvideo1", "countvideo2", "countvideo3"}, ids)
+    check("with title and length", j["items"][0]["title"] == "Counting: Song 2" and
+          abs(j["items"][0]["duration"] - SECONDS) < 0.1, j["items"][0])
+    _, j, _ = toy.get("/yt/api/watched?kind=h264&audio=mp3")
+    check("toy without Opus/AAC: only the MP3 copy", [i["id"] for i in j["items"]] == ["countvideo2"], j)
+    _, j, _ = toy.req("POST", "/yt/api/play", {"id": "countvideo1", "kind": "h264", "audio": ["opus", "mp3"]})
+    check("H.264 toy gets the MPEG-1 copy at once", j.get("state") == "ready"
+          and "/mpeg1/countvideo1/" in j.get("manifest", ""), j)
+    _, j, _ = toy.req("POST", "/yt/api/play", {"id": "countvideo3", "kind": "mpeg1", "audio": ["mp4", "mp3"]})
+    check("a copy with sound this toy can't play is made again", j.get("state") != "ready", j)
+    wait_for(lambda: toy.get("/yt/api/play/mpeg1/countvideo3")[1].get("state") == "ready"
+             and not json.load(open(os.path.join(root, "site", "media", "yt", "mpeg1", "countvideo3",
+                                                  "manifest.json")))["growing"], 120)
+    check_item(toy, root, "mpeg1/countvideo3", "mpeg1", ".m4a")
+
+    print("no internet")
+    set_offline(root, True)
+    st, j, _ = toy.req("GET", "/yt/api/search?q=offline%20words", raw=True)
+    check("offline search -> plain reason", st == 502 and "internet" in j.get("error", ""), (st, j))
+    _, j, _ = toy.get("/yt/api/watched?kind=mpeg1&audio=opus,mp3")
+    # (countvideo3's copy now has AAC sound, which this toy doesn't take)
+    check("Watched still lists what is on the Pi", sorted(i["id"] for i in j.get("items", [])) ==
+          ["countvideo1", "countvideo2"], j)
+    set_offline(root, False)
+
+    print("sign-in expired")
+    st, j, _ = parent.req("POST", "/add/api/youtube-cookies", (jar + ".youtube.com\tTRUE\t/\tTRUE\t0\tX\tEXPIRED\n")
+                          .encode())
+    st, j, _ = toy.req("GET", "/yt/api/feed/home", raw=True)
+    check("rotated cookies -> toy says sign in again", st == 403 and "signed the toy out" in j.get("error", ""),
+          (st, j))
+    st, j, _ = toy.req("GET", "/yt/api/search?q=more", raw=True)
+    check("search still works", st == 200 and j["items"], (st, j))
+
+    print("sign out")
+    st, j, _ = parent.post("/add/api/youtube-signout")
+    st2, j2, _ = toy.req("GET", "/yt/api/feed/home", raw=True)
+    check("signed out: Home feed asks for sign-in", st == 200 and st2 == 403, (st, st2))
+
+
+def unit(root):
+    """The cache outside the server: eviction and a restart's clean-up."""
+    sys.path.insert(0, os.path.join(REPO, "add"))
+    import ytplay
+
+    class App:
+        media = os.path.join(root, "unit", "media")
+        incoming = os.path.join(root, "unit", "incoming")
+        state = os.path.join(root, "unit", "state")
+
+        def log(self, msg):
+            pass
+
+    app = App()
+    for d in (app.media, app.incoming, app.state):
+        os.makedirs(d, exist_ok=True)
+    now = int(time.time())
+    cache = {}
+    for i, (vid, age) in enumerate((("aaaaaaaaaa1", 9000), ("aaaaaaaaaa2", 5000), ("aaaaaaaaaa3", 100))):
+        d = os.path.join(app.media, "yt", "mpeg1", vid)
+        os.makedirs(d)
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            f.write("{}")
+        cache["mpeg1/" + vid] = {"bytes": 400, "complete": True, "last": now - age}
+    os.makedirs(os.path.join(app.media, "yt", "mpeg1", "unfinished1"))
+    os.makedirs(os.path.join(app.media, "yt", "h264", "unlisted001"))
+    cache["h264/unfinished1"] = {"bytes": 1}
+    with open(os.path.join(app.state, "yt-cache.json"), "w") as f:
+        json.dump(cache, f)
+
+    class Http(Exception):
+        def __init__(self, code, msg):
+            super().__init__(msg)
+            self.code = code
+
+    yt = ytplay.YouTube(app, Http, str, lambda e: False)
+    check("restart: unfinished and unlisted builds removed", sorted(yt.cache) == [
+        "mpeg1/aaaaaaaaaa1", "mpeg1/aaaaaaaaaa2", "mpeg1/aaaaaaaaaa3"] and not os.path.exists(
+        os.path.join(app.media, "yt", "h264", "unlisted001")), sorted(yt.cache))
+    ytplay.CACHE_BYTES = 800
+    yt.make_room(0)
+    check("over the limit: the least recently watched goes", sorted(yt.cache) == [
+        "mpeg1/aaaaaaaaaa2", "mpeg1/aaaaaaaaaa3"] and not os.path.exists(
+        os.path.join(app.media, "yt", "mpeg1", "aaaaaaaaaa1")), sorted(yt.cache))
+    ytplay.CACHE_BYTES = 100
+    yt.make_room(0)
+    check("one watched in the last 10 minutes stays (may be playing)", sorted(yt.cache) == ["mpeg1/aaaaaaaaaa3"],
+          sorted(yt.cache))
+    try:
+        yt.make_room(shutil.disk_usage(app.media).free * 2)
+        check("card too full -> plain message", False)
+    except Http as e:
+        check("card too full -> plain message", e.code == 507 and "too full" in str(e), e)
+    check("index saved", sorted(json.load(open(os.path.join(app.state, "yt-cache.json")))) == ["mpeg1/aaaaaaaaaa3"])
+
+
+def setup(root):
+    """Scratch root with the fake YouTube (also used by tools/e2e-add.sh --yt)."""
+    test_add.setup(root)
+    with open(os.path.join(root, "yt-dlp", "bin", "yt-dlp"), "w") as f:
+        f.write(FAKE_YTDLP)
+    make_media(os.path.join(root, "fake-media"))
+
+
+def main():
+    if sys.argv[1:2] == ["--setup"]:
+        setup(sys.argv[2])
+        return
+    keep = "--keep" in sys.argv
+    root = tempfile.mkdtemp(prefix="tstream-yt-")
+    print("root:", root)
+    setup(root)
+    port = test_add.free_port()
+    env = dict(os.environ, FAKE_ROOT=root)
+    log = open(os.path.join(root, "addserver.log"), "w")
+    srv = subprocess.Popen([sys.executable, "-u", os.path.join(REPO, "add", "addserver.py"), "--root", root,
+                            "--port", str(port), "--prep-dir", os.path.join(REPO, "prep")],
+                           stdout=log, stderr=subprocess.STDOUT, env=env)
+    try:
+        def up():
+            try:
+                socket.create_connection(("127.0.0.1", port), 1).close()
+                return True
+            except OSError:
+                return False
+        if not wait_for(up, 15):
+            raise SystemExit("the server did not start")
+        run(port, root)
+        print("cache")
+        unit(root)
+    finally:
+        srv.terminate()
+        srv.wait(10)
+        log.close()
+        print("\n%d passed, %d failed" % (len(PASS), len(FAIL)))
+        if FAIL:
+            print("server log:\n" + open(os.path.join(root, "addserver.log")).read()[-4000:])
+        if not keep and not FAIL:
+            shutil.rmtree(root, ignore_errors=True)
+    sys.exit(1 if FAIL else 0)
+
+
+if __name__ == "__main__":
+    main()

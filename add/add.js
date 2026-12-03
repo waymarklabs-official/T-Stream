@@ -415,7 +415,54 @@
     renderJobs();
     renderPlaylists();
     renderHelp();
+    renderYouTube();
   }
+
+  // --------------------------------------------------- YouTube sign-in ---
+
+  function renderYouTube() {
+    const y = state.youtube || {};
+    const st = $('ytstatus');
+    if (!y.enabled) {
+      st.textContent = 'The YouTube downloader is not installed on the Pi yet (run tstream update on the Pi).';
+      st.className = 'msg bad';
+    } else if (y.signedIn) {
+      st.textContent = 'Signed in' + (y.since ? ' (since ' + new Date(y.since * 1000).toLocaleDateString() + ')' : '') +
+        ': the toy shows your Home and Subscriptions.';
+      st.className = 'msg ok';
+    } else {
+      st.textContent = 'Not signed in: the toy can search YouTube, but has no Home or Subscriptions.';
+      st.className = 'msg';
+    }
+    $('ytsignout').hidden = !y.signedIn;
+    $('cookiepick').textContent = y.signedIn ? 'Send a new cookies file' : 'Choose the cookies file';
+  }
+
+  $('cookiepick').addEventListener('click', () => $('cookiefile').click());
+  $('cookiefile').addEventListener('change', async () => {
+    const f = $('cookiefile').files[0];
+    $('cookiefile').value = '';
+    if (!f) return;
+    if (f.size > 2 * 1024 * 1024) return setMsg('ytmsg', 'That file is too big for a cookies file.', 'bad');
+    setMsg('ytmsg', 'Sending...');
+    try {
+      await api('POST', 'youtube-cookies', f);
+      setMsg('ytmsg', 'Signed in. On the toy, choose YouTube in the menu.', 'ok');
+      refresh();
+    } catch (err) {
+      setMsg('ytmsg', err.message, 'bad');
+    }
+  });
+  $('ytsignout').addEventListener('click', async () => {
+    if (!confirm('Sign the toy out of YouTube? Search keeps working.')) return;
+    try {
+      await api('POST', 'youtube-signout');
+      setMsg('ytmsg', 'Signed out.', '');
+      refresh();
+    } catch (err) {
+      setMsg('ytmsg', err.message, 'bad');
+    }
+  });
 
   function renderSpace() {
     const s = state.space;

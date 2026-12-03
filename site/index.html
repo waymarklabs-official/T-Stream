@@ -13,7 +13,22 @@
   <header class="topbar">
     <div class="brand"><span class="dot"></span>T-Stream</div>
     <select id="category" class="category" aria-label="Category"></select>
+    <div id="ytbar" class="ytbar" hidden>
+      <div class="yttabs">
+        <button id="yt-home" class="tab" type="button" data-view="home">Home</button>
+        <button id="yt-subs" class="tab" type="button" data-view="subs">Subscriptions</button>
+        <button id="yt-watched" class="tab" type="button" data-view="watched">Watched</button>
+      </div>
+      <form id="ytsearch" class="ytsearch" role="search">
+        <input id="ytq" type="search" enterkeyhint="search" autocomplete="off" autocapitalize="off" spellcheck="false"
+               maxlength="100" placeholder="Search YouTube" aria-label="Search YouTube">
+        <button class="go" type="submit" aria-label="Search">
+          <svg viewBox="0 0 24 24"><circle cx="10.5" cy="10.5" r="6.5" fill="none" stroke="currentColor" stroke-width="3"/><path d="m15.5 15.5 5 5" stroke="currentColor" stroke-width="3" stroke-linecap="round"/></svg>
+        </button>
+      </form>
+    </div>
   </header>
+  <div id="ytnote" class="ytnote" hidden></div>
   <main id="grid" class="grid" aria-live="polite"></main>
   <div id="message" class="message" hidden></div>
 </div>
@@ -22,6 +37,10 @@
   <img id="poster" class="poster" alt="" draggable="false">
   <div id="stage" class="stage"></div>
   <div id="spinner" class="spinner" hidden></div>
+  <div id="prep" class="prep" hidden>
+    <p id="preptext">Getting it ready...</p>
+    <div class="prepbar"><span id="prepfill"></span></div>
+  </div>
 
   <div id="controls" class="controls">
     <div class="ctl-top">

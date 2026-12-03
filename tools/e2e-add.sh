@@ -2,11 +2,17 @@
 # End-to-end test of the add-videos page through the real Caddy config:
 # scratch root + fake yt-dlp (tools/test_add.py --setup), add/addserver.py,
 # Caddy running server/Caddyfile.template on spare ports, and the page driven
-# in headless Chromium at phone size (tools/e2e-add.js).
+# in headless Chromium at phone size (tools/e2e-add.js). With --yt: the toy's
+# YouTube tab instead, with a fake YouTube (tools/test_yt.py, tools/e2e-yt.js).
 #
-#   tools/e2e-add.sh [--keep]
+#   tools/e2e-add.sh [--yt] [--keep]
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+SETUP="$REPO/tools/test_add.py" JS="$REPO/tools/e2e-add.js"
+if [ "${1:-}" = --yt ]; then
+  SETUP="$REPO/tools/test_yt.py" JS="$REPO/tools/e2e-yt.js"
+  shift
+fi
 ROOT=$(mktemp -d /tmp/tstream-e2e-add.XXXXXX)
 P_HTTP=18080 P_HTTPS=18443 P_FUNNEL=18099 P_ASK=18081 P_ADD=18098 P_ADMIN=18019
 KEY=e2etestkey1234
@@ -18,7 +24,7 @@ cleanup() {
 }
 trap 'cleanup' EXIT
 
-python3 "$REPO/tools/test_add.py" --setup "$ROOT"
+python3 "$SETUP" --setup "$ROOT"
 rsync -a --exclude /media/ "$REPO/site/" "$ROOT/site/"
 
 # config with a known secret link, and the Caddyfile on spare ports
@@ -32,7 +38,7 @@ s = open(tpl).read()
 s = s.replace("@ROOT@", root).replace("@LOG@", root + "/caddy-access.log").replace("@REMOTE_KEY@", key)
 for old, new in (("\nhttp:// {", "\nhttp://:%s {" % http), ("\nhttps:// {", "\nhttps://:%s {" % https),
                  ("\nhttp://:8099 {", "\nhttp://:%s {" % funnel), ("127.0.0.1:2080", "127.0.0.1:" + ask),
-                 ("reverse_proxy 127.0.0.1:8098", "reverse_proxy 127.0.0.1:" + add)):
+                 ("127.0.0.1:8098", "127.0.0.1:" + add)):
     assert old in s, old
     s = s.replace(old, new)
 s = s.replace("{\n", "{\n\tadmin localhost:%s\n\tstorage file_system {\n\t\troot %s/caddy-data\n\t}\n" % (admin, root), 1)
@@ -51,7 +57,7 @@ for _ in $(seq 1 50); do
 done
 
 status=0
-NODE_PATH=$(npm root -g) node "$REPO/tools/e2e-add.js" "http://127.0.0.1:$P_HTTP/" "$(cat "$ROOT/state/add-pin.txt")" \
+NODE_PATH=$(npm root -g) node "$JS" "http://127.0.0.1:$P_HTTP/" "$(cat "$ROOT/state/add-pin.txt")" \
   "$ROOT" "http://127.0.0.1:$P_FUNNEL/" "$KEY" || status=$?
 if [ $status -ne 0 ]; then
   echo "--- addserver.log"; tail -30 "$ROOT/addserver.log"

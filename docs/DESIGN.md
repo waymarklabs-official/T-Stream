@@ -165,6 +165,59 @@ prep changes that came with it:
 - It deletes a rebuilt video's previous version 6 h after the rebuild.
 - It discards a build whose source was removed meanwhile.
 
+## YouTube on the toy (`add/ytplay.py`)
+
+The toy's YouTube tab talks to the add service under `/yt/api/` (no PIN: the
+toy can't log in). Caddy forwards `/yt/*` from the `http://`/`https://` sites
+with the same address checks as `/add/`, and on the Funnel port only inside
+the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
+
+- **Lists:** `feed/home` and `feed/subs` are yt-dlp `--flat-playlist -J` of
+  `:ytrec` / `:ytsubs` with the parent's cookies; `search?q=` is `ytsearch48:`
+  without them. Each yt-dlp run gets its own copy of the cookie file (yt-dlp
+  writes the jar back on exit). Lists are cached 10 min (feeds) / 30 min
+  (search); live entries are dropped. A failed feed run whose stderr talks
+  about sign-in or rotated cookies is a 403 "sign in again". Thumbnails come
+  from `i.ytimg.com` through the Pi (`thumb/<id>.jpg`, kept 7 days, served
+  stale when offline), so the toy only ever talks to the Pi.
+- **Cookies:** `POST /add/api/youtube-cookies` (PIN) takes a Netscape
+  cookies.txt with YouTube sign-in cookies (`#HttpOnly_` lines count) and
+  keeps it as `state/youtube-cookies.txt`, mode 0600.
+- **Play now:** `POST play {id, kind, audio}`. `kind` is what the toy decodes
+  (`CanvasPlayer.preferredKind()`: `h264` when WebCodecs takes avc1 at 854x480,
+  else `mpeg1`); `audio` the sound formats it plays (`opus`, `mp4`, `mp3`).
+  One build at a time; a new tap cancels the previous unfinished one.
+  1. `yt-dlp -J -f "bv*+ba/b" -S res:480,vcodec:h264,acodec:<opus|aac>`
+     reads the formats once (refuses live, over 4 h).
+  2. Two `yt-dlp --load-info-json ... -f <id> --no-part` downloads start at
+     once from that JSON (no second extraction): picture and sound.
+  3. A feeder thread follows the growing picture file into
+     `ffmpeg -i pipe:0` (same filter chain as prep: `prep.video_chain`, with
+     `PTS` unshifted since YouTube's streams both start at 0) writing
+     Matroska to a pipe, which `cvs.packetize(..., on_segment=)` cuts into
+     CVS1 segments as they come.
+  4. A sound thread waits for the sound download and copies it as is: Opus
+     from WebM into Ogg (`-c:a copy -f ogg`, the library's own format), AAC
+     `.m4a` moved; MP3 only when the toy takes neither.
+  5. Every segment rewrites `manifest.json` with `"growing": true`; the build
+     reports `ready` once the sound and 2 segments (8 s) are there. The last
+     write has `"growing": false` and the real duration.
+- **Cache:** `site/media/yt/<kind>/<id>/<stamp>/` (prep ignores it: no
+  `manifest.json` at `media/yt/`), indexed in `state/yt-cache.json`. Least
+  recently watched go first above 3 GB (`TSTREAM_YT_CACHE_BYTES`) or when the
+  card needs room; one watched in the last 10 minutes stays. An H.264 toy
+  takes a cached MPEG-1 copy too. A build only ever deletes its own stamp
+  folder and its own manifest, so taps A, B, A in quick succession can't
+  remove the new A. A restart removes unfinished builds.
+- **Player:** with `growing`, `player.js` re-reads the manifest every 1.5 s
+  (cache-busted), waits at the end of the converted segments instead of
+  ending, pauses the sound 0.4 s before the edge (state `buffering`,
+  `edgeWait`) and resumes once 3 s more are converted, keeps seeks 1 s inside
+  the converted part, and fails with a plain message if the manifest
+  disappears (404) or belongs to another build.
+- **yt-dlp lock:** an `RWLock`: list reads, downloads and builds share it; the
+  hourly update takes it alone, so yt-dlp is never replaced mid-run.
+
 ## How prep runs FFmpeg
 
 Bookworm's FFmpeg 5.1 runs one process's work mostly one step after another,
@@ -227,6 +280,11 @@ tools/test_add.py       # add-videos service + real prep, fake yt-dlp: PIN, uplo
                         # pieces, chunked), links, errors, yt-dlp update+retry, playlists, removal, keys
 tools/e2e-add.sh        # the page at phone size through Caddy (spare ports): paste, 3-piece upload,
                         # toy picks it up by itself, removal, share target, Funnel port can't reach /add/
+tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, frame-counter video): lists,
+                        # sign-in, play-now states, every frame + beep of the result, Opus/AAC/MP3,
+                        # cache + eviction, cancel, quick taps A-B-A, offline, expired sign-in
+tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
+                        # every frame and sync checked, cache replay, search, Watched, offline, Funnel
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 
@@ -234,5 +292,6 @@ tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 compares it with the frame's timestamp (decode correctness) and with
 `audio.currentTime` (sync). It covers playback, seek, ±10 s, pause, resync,
 resume, injected decoder crash/hang (→ MPEG-1 fallback), and an optional long
-run for memory. Note: Playwright's open-source Chromium has no H.264, so there
-the WebCodecs path runs on a VP9 track (`tools/test-config.json`).
+run for memory. Older Playwright Chromium builds had no H.264, hence the VP9
+track in `tools/test-config.json`; Chromium 157 has it (the YouTube test
+decodes H.264 through WebCodecs).

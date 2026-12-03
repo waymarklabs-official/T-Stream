@@ -48,6 +48,8 @@
 	header @opus Content-Type audio/ogg
 	@mp3 path *.mp3
 	header @mp3 Content-Type audio/mpeg
+	@m4a path *.m4a
+	header @m4a Content-Type audio/mp4
 	@crt path /ca.crt
 	header @crt Content-Type application/x-x509-ca-cert
 
@@ -83,6 +85,16 @@
 		request_body {
 			max_size 20MB
 		}
+		reverse_proxy 127.0.0.1:8098
+	}
+	# The toy's YouTube tab (browse, search, convert while playing), from the
+	# same networks as the add-videos page
+	@yt path /yt/*
+	handle @yt {
+		@ytoutside not remote_ip 127.0.0.0/8 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 100.64.0.0/10 169.254.0.0/16 ::1/128 fc00::/7 fe80::/10 2000::/3
+		respond @ytoutside 403
+		@ytfunnel header Tailscale-Funnel-Request *
+		respond @ytfunnel 403
 		reverse_proxy 127.0.0.1:8098
 	}
 	handle {
@@ -122,6 +134,9 @@ http://:8099 {
 		# (an empty 404 makes Safari save it as a file)
 		@add path /add /add/*
 		respond @add "The add-videos page is not on the toy's link. On your phone, with Tailscale on, open the Pi's Tailscale address followed by /add/ (the command tstream on the Pi shows it)." 404
+		# the toy's YouTube tab, behind the secret link like everything else here
+		@yt path /yt/*
+		reverse_proxy @yt 127.0.0.1:8098
 		import tstream-files
 	}
 	handle {

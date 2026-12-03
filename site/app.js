@@ -32,6 +32,9 @@
   var homeScroll = 0;
   var audioUnlocked = false;
   var lastTouch = 0;
+  var YT = '\u0001youtube'; // the category select's YouTube entry
+  var yt = { info: null, view: store.get('ytview', 'home'), query: '', items: null, shown: '', token: 0,
+             prepToken: 0, prepTimer: 0, byId: {}, kind: null };
 
   function fmt(t) {
     t = Math.max(0, Math.floor(t || 0));
@@ -77,6 +80,11 @@
       if (!hasItems(c)) retryCatalog(10000);
     }, function (err) {
       if (catalog) return; // keep showing the library we already have
+      if (ytEnabled()) { // YouTube still works
+        catalog = { categories: [] };
+        buildHome();
+        return;
+      }
       showMessage(/HTTP 404/.test(err && err.message)
         ? 'No video library found yet.<br>Put videos in the <b>source</b> folder on the Pi and run <b>prep</b>.'
         : 'Can\'t reach the video box right now.<br>Trying again...');
@@ -89,61 +97,294 @@
     itemsById = {};
     sel.innerHTML = '';
     var cats = catalog.categories || [];
-    if (!cats.length) {
-      sel.hidden = true;
-      $('grid').innerHTML = '';
-      showMessage('No videos yet.<br>Put videos in the <b>source</b> folder on the Pi and run <b>prep</b>.');
-      return;
-    }
-    $('message').hidden = true;
-    sel.hidden = cats.length < 2;
     for (var i = 0; i < cats.length; i++) {
       var o = el('option', '', cats[i].name);
       o.value = cats[i].name;
       sel.appendChild(o);
       for (var j = 0; j < cats[i].items.length; j++) itemsById[cats[i].items[j].id] = cats[i].items[j];
     }
+    if (ytEnabled()) {
+      var y = el('option', '', 'YouTube');
+      y.value = YT;
+      sel.appendChild(y);
+    }
+    sel.hidden = sel.options.length < 2;
+    if (!sel.options.length) {
+      $('grid').innerHTML = '';
+      $('ytbar').hidden = true;
+      showMessage('No videos yet.<br>Put videos in the <b>source</b> folder on the Pi and run <b>prep</b>.');
+      return;
+    }
     var saved = store.get('cat', null);
-    for (var k = 0; k < cats.length; k++) if (cats[k].name === saved) sel.selectedIndex = k;
+    for (var k = 0; k < sel.options.length; k++) if (sel.options[k].value === saved) sel.selectedIndex = k;
     renderGrid();
+  }
+
+  function card(item, onTap) {
+    var c = el('button', 'card');
+    c.type = 'button';
+    var th = el('div', 'thumb');
+    var img = el('img');
+    img.src = item.thumb;
+    img.alt = '';
+    img.draggable = false;
+    img.setAttribute('loading', 'lazy');
+    img.onerror = function () { img.style.visibility = 'hidden'; };
+    th.appendChild(img);
+    if (item.duration) th.appendChild(el('span', 'dur', fmt(item.duration)));
+    var pos = store.get('pos.' + item.id, 0);
+    if (pos > 10 && item.duration) {
+      var bar = el('span', 'bar');
+      bar.style.width = Math.min(100, pos / item.duration * 100) + '%';
+      th.appendChild(bar);
+    }
+    c.appendChild(th);
+    c.appendChild(el('span', 'name', item.title));
+    if (item.channel) c.appendChild(el('span', 'channel', item.channel));
+    c.addEventListener('click', onTap);
+    return c;
   }
 
   function renderGrid() {
     var sel = $('category'), grid = $('grid');
-    var cats = catalog ? catalog.categories : [];
-    var cat = cats[sel.selectedIndex] || cats[0];
+    if (sel.value === YT) return showYouTube();
+    $('ytbar').hidden = true;
+    $('ytnote').hidden = true;
+    $('message').hidden = true;
+    var cats = catalog ? catalog.categories : [], cat = null;
+    for (var i = 0; i < cats.length; i++) if (cats[i].name === sel.value) cat = cats[i];
     grid.innerHTML = '';
     if (!cat) return;
     cat.items.forEach(function (item) {
-      var card = el('button', 'card');
-      card.type = 'button';
-      var th = el('div', 'thumb');
-      var img = el('img');
-      img.src = item.thumb;
-      img.alt = '';
-      img.draggable = false;
-      img.setAttribute('loading', 'lazy');
-      img.onerror = function () { img.style.visibility = 'hidden'; };
-      th.appendChild(img);
-      th.appendChild(el('span', 'dur', fmt(item.duration)));
-      var pos = store.get('pos.' + item.id, 0);
-      if (pos > 10 && item.duration) {
-        var bar = el('span', 'bar');
-        bar.style.width = Math.min(100, pos / item.duration * 100) + '%';
-        th.appendChild(bar);
-      }
-      card.appendChild(th);
-      card.appendChild(el('span', 'name', item.title));
-      card.addEventListener('click', function () { openItem(item.id); });
-      grid.appendChild(card);
+      grid.appendChild(card(item, function () { openItem(item.id); }));
     });
   }
 
   $('category').addEventListener('change', function () {
     store.set('cat', $('category').value);
+    yt.shown = '';
     renderGrid();
     window.scrollTo(0, 0);
   });
+
+  // ---------------------------------------------------------- YouTube ---
+  // Home feed, Subscriptions and search come from the Pi (yt/api/, the
+  // parent's YouTube sign-in); a tapped video is converted by the Pi and
+  // starts playing while the rest is still converting.
+
+  function ytEnabled() { return !!(yt.info && yt.info.enabled); }
+
+  function loadYtInfo() {
+    return TStream.getJSON('yt/api/info?t=' + Date.now()).then(function (i) { yt.info = i; }, noop);
+  }
+
+  // The toy's own formats: the Pi converts the picture for this decoder and
+  // keeps YouTube's sound as it is when the toy plays it.
+  var ytKind = TStream.CanvasPlayer.preferredKind(params.backend).then(function (k) { yt.kind = k; return k; },
+    function () { yt.kind = 'mpeg1'; return 'mpeg1'; });
+
+  function ytAudio() {
+    var out = [];
+    try {
+      if (audio.canPlayType('audio/ogg; codecs=opus')) out.push('opus');
+      if (audio.canPlayType('audio/mp4; codecs="mp4a.40.2"')) out.push('mp4');
+    } catch (e) { /* none */ }
+    out.push('mp3');
+    return out;
+  }
+
+  // XHR with the Pi's own error text ({error: ...}) when it has one.
+  function ytApi(method, path, body) {
+    return new Promise(function (resolve, reject) {
+      var x = new XMLHttpRequest();
+      x.open(method, path, true);
+      x.timeout = 150000; // a search can take a while on a slow Pi
+      if (body) {
+        x.setRequestHeader('Content-Type', 'application/json');
+        x.setRequestHeader('X-TStream', '1');
+      }
+      x.onload = function () {
+        var j = null;
+        try { j = JSON.parse(x.responseText); } catch (e) { /* not JSON */ }
+        if (x.status >= 200 && x.status < 300 && j) return resolve(j);
+        var err = new Error((j && j.error) || 'The video box answered ' + x.status);
+        err.status = x.status;
+        reject(err);
+      };
+      x.onerror = x.ontimeout = function () {
+        var err = new Error('Can\'t reach the video box. Is the Wi-Fi on?');
+        err.status = 0;
+        reject(err);
+      };
+      x.send(body ? JSON.stringify(body) : null);
+    });
+  }
+
+  function showYouTube() {
+    $('ytbar').hidden = false;
+    var key = yt.view + '\u0001' + yt.query;
+    if (yt.items && yt.shown === key && yt.view !== 'watched') return renderYt();
+    loadYt(yt.view);
+  }
+
+  function setTabs() {
+    var tabs = document.querySelectorAll('.yttabs .tab');
+    for (var i = 0; i < tabs.length; i++) {
+      if (tabs[i].getAttribute('data-view') === yt.view) tabs[i].classList.add('on');
+      else tabs[i].classList.remove('on');
+    }
+    $('yt-subs').hidden = !(yt.info && yt.info.signedIn);
+  }
+
+  // note: shown above the videos (why Watched opened by itself)
+  function loadYt(view, note) {
+    yt.view = view;
+    if (view !== 'search' && !note) store.set('ytview', view);
+    setTabs();
+    var token = ++yt.token;
+    yt.items = null;
+    $('grid').innerHTML = '';
+    $('ytnote').hidden = !note;
+    $('ytnote').textContent = note || '';
+    showMessage('Loading...');
+    loadYtInfo().then(function () {
+      setTabs();
+      return ytKind;
+    }).then(function (kind) {
+      if (token !== yt.token) return null;
+      var url = view === 'search' ? 'yt/api/search?q=' + encodeURIComponent(yt.query)
+        : view === 'watched' ? 'yt/api/watched?kind=' + kind + '&audio=' + ytAudio().join(',')
+          : 'yt/api/feed/' + view;
+      return ytApi('GET', url);
+    }).then(function (j) {
+      if (!j || token !== yt.token) return;
+      yt.items = j.items || [];
+      yt.shown = view + '\u0001' + yt.query;
+      renderYt();
+    }, function (err) {
+      if (token !== yt.token) return;
+      var why = err.message;
+      if (err.status === 403 && view !== 'search') {
+        why = 'To see your YouTube ' + (view === 'subs' ? 'subscriptions' : 'Home') +
+          ' here, sign in on the <b>Add videos</b> page (on your phone), under <b>YouTube on the toy</b>.<br>' +
+          'Searching works without it.';
+        showMessage(why);
+        return;
+      }
+      if (view !== 'watched') { // no internet (the car): what is already on the Pi still plays
+        loadYt('watched', why + ' These are already on the video box:');
+        return;
+      }
+      showMessage('');
+      $('message').appendChild(el('p', '', why));
+    });
+  }
+
+  function renderYt() {
+    var grid = $('grid');
+    grid.innerHTML = '';
+    setTabs();
+    if (!yt.items.length) {
+      showMessage(yt.view === 'watched' ? 'Nothing watched yet. Videos you watch from YouTube stay here for a while,' +
+        ' and play without internet.' : yt.view === 'search' ? 'Nothing found.' : 'Nothing here.');
+      return;
+    }
+    $('message').hidden = true;
+    yt.items.forEach(function (item) {
+      yt.byId[item.id] = item;
+      var view = { id: 'yt-' + item.id, title: item.title, channel: item.channel, duration: item.duration,
+                   thumb: item.thumb };
+      grid.appendChild(card(view, function () { openYouTube(item); }));
+    });
+  }
+
+  var tabs = document.querySelectorAll('.yttabs .tab');
+  for (var ti = 0; ti < tabs.length; ti++) {
+    tabs[ti].addEventListener('click', function (e) {
+      yt.query = '';
+      $('ytq').value = '';
+      loadYt(e.currentTarget.getAttribute('data-view'));
+    });
+  }
+  $('ytsearch').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var q = $('ytq').value.replace(/^\s+|\s+$/g, '');
+    if (!q) return;
+    $('ytq').blur(); // hide the keyboard
+    yt.query = q;
+    loadYt('search');
+  });
+
+  function openYouTube(item) {
+    unlockAudio();
+    goFullscreen();
+    openedFromHome = true;
+    yt.byId[item.id] = item;
+    location.hash = '#/yt/' + item.id;
+  }
+
+  // The player screen at once (picture of the video, "Getting it ready"),
+  // then playback as soon as the Pi has the first seconds converted.
+  function startYouTube(vid) {
+    var info = yt.byId[vid] || {};
+    var item = { id: 'yt-' + vid, yt: vid, title: info.title || '', duration: info.duration || 0,
+                 thumb: 'yt/api/thumb/' + vid + '.jpg', manifest: null };
+    showPlayerScreen(item);
+    showPrep(0, 'Getting it ready...');
+    var token = ++yt.prepToken, kind = null, misses = 0, restarted = false;
+    function alive() { return token === yt.prepToken && current === item; }
+    function follow(s) {
+      if (!alive()) return;
+      misses = 0;
+      if (s.title && !item.title) {
+        item.title = s.title;
+        $('title').textContent = s.title;
+      }
+      if (s.state === 'ready') {
+        $('prep').hidden = true;
+        item.manifest = s.manifest;
+        createPlayer(item);
+        return;
+      }
+      if (s.state === 'failed') return prepFailed(s.error || 'It could not be converted.');
+      if (s.state === 'none') { // the Pi started another video meanwhile: ask again, once
+        if (restarted) return prepFailed('Another video was started on the video box.');
+        restarted = true;
+        return post();
+      }
+      showPrep(s.pct || 0, s.state === 'downloading' ? 'Getting it ready...' : 'Almost ready...');
+      yt.prepTimer = setTimeout(poll, 700);
+    }
+    function retry(err) {
+      if (!alive()) return;
+      if (err.status === 0 && ++misses < 8) { yt.prepTimer = setTimeout(poll, 1500); return; }
+      prepFailed(err.message);
+    }
+    function poll() {
+      if (alive()) ytApi('GET', 'yt/api/play/' + kind + '/' + vid).then(follow, retry);
+    }
+    function post() {
+      return ytApi('POST', 'yt/api/play', { id: vid, kind: kind, audio: ytAudio() }).then(follow, function (err) {
+        if (alive()) prepFailed(err.message);
+      });
+    }
+    ytKind.then(function (k) {
+      kind = k;
+      if (alive()) post();
+    });
+  }
+
+  function showPrep(pct, text) {
+    $('prep').hidden = false;
+    $('spinner').hidden = false;
+    $('preptext').textContent = text;
+    $('prepfill').style.width = Math.max(4, Math.min(100, pct)) + '%';
+  }
+
+  function prepFailed(msg) {
+    $('prep').hidden = true;
+    onError(new Error(msg));
+  }
 
   // ------------------------------------------------- start from a tap ---
 
@@ -190,11 +431,16 @@
   }
 
   function goHome() {
-    if (openedFromHome && /^#\/play\//.test(location.hash)) history.back();
+    if (openedFromHome && /^#\/(play|yt)\//.test(location.hash)) history.back();
     else location.replace('#/');
   }
 
   function route() {
+    var y = /^#\/yt\/([\w-]{11})$/.exec(location.hash);
+    if (y) {
+      if (!current || current.id !== 'yt-' + y[1]) startYouTube(y[1]);
+      return;
+    }
     if (!catalog) return;
     var m = /^#\/play\/([\w-]+)/.exec(location.hash);
     var item = m && itemsById[m[1]];
@@ -251,6 +497,13 @@
 
   function onState(s) {
     $('spinner').hidden = !(s === 'loading' || s === 'buffering' || s === 'seeking');
+    if (s === 'buffering' && player && player.edgeWait) {
+      showPrep(100, 'Still getting the next part ready...');
+      $('prepfill').parentNode.hidden = true;
+    } else if (!$('prep').hidden && player) {
+      $('prep').hidden = true;
+      $('prepfill').parentNode.hidden = false;
+    }
     if (s === 'playing') {
       setPlayingClass(true);
       acquireWakeLock();
@@ -265,6 +518,7 @@
 
   function onError(err) {
     $('spinner').hidden = true;
+    $('prep').hidden = true;
     $('errordetail').textContent = err && err.message ? err.message : String(err);
     $('errorcard').hidden = false;
     $('controls').classList.add('hide');
@@ -276,8 +530,13 @@
   }
 
   function startPlayer(item) {
-    if (player) stopPlayer();
-    homeScroll = window.pageYOffset || 0;
+    showPlayerScreen(item);
+    createPlayer(item);
+  }
+
+  function showPlayerScreen(item) {
+    if (current) stopPlayer(true);
+    if ($('player').hidden) homeScroll = window.pageYOffset || 0;
     current = item;
     $('home').hidden = true;
     $('player').hidden = false;
@@ -285,9 +544,14 @@
     $('poster').hidden = false;
     $('title').textContent = item.title;
     $('errorcard').hidden = true;
+    $('prep').hidden = true;
     setPlayingClass(false);
     showControls();
+    timers.ui = setInterval(updateUI, 250);
+    updateUI();
+  }
 
+  function createPlayer(item) {
     var cfg = {};
     var base = (catalog && catalog.player) || {};
     for (var k in base) cfg[k] = base[k];
@@ -311,14 +575,15 @@
       if (player === p && !document.hidden) p.play();
     }, noop);
 
-    timers.ui = setInterval(updateUI, 250);
     timers.save = setInterval(function () { if (player && player.state === 'playing') savePos(); }, 5000);
     if (params.debug === '1') $('debug').hidden = false;
     updateUI();
   }
 
-  function stopPlayer() {
+  function stopPlayer(switching) {
     savePos();
+    clearTimeout(yt.prepTimer);
+    yt.prepToken++;
     clearInterval(timers.ui);
     clearInterval(timers.save);
     clearTimeout(timers.hide);
@@ -327,6 +592,8 @@
     player = null;
     current = null;
     dragging = false;
+    $('prep').hidden = true;
+    if (switching) return;
     $('player').hidden = true;
     $('home').hidden = false;
     renderGrid();
@@ -335,8 +602,7 @@
   }
 
   function updateUI() {
-    if (!player) return;
-    var t = player.currentTime, d = player.duration || (current && current.duration) || 0;
+    var t = player ? player.currentTime : 0, d = (player && player.duration) || (current && current.duration) || 0;
     var scrub = $('scrub');
     if (!dragging) {
       if (+scrub.max !== d && d > 0) scrub.max = d;
@@ -344,6 +610,10 @@
       $('elapsed').textContent = fmt(t);
     }
     $('total').textContent = fmt(d);
+    if (!player) return;
+    // still converting (YouTube): the part that can play is the lighter one
+    var avail = player.growing && d ? Math.min(100, player.availableEnd() / d * 100) : 100;
+    scrub.style.setProperty('--avail', avail.toFixed(1) + '%');
     var s = player.stats();
     if (s.drawn > 0) $('poster').hidden = true;
     if (!$('debug').hidden) renderDebug(s);
@@ -482,7 +752,7 @@
     if (!current && catalog && !document.hidden && Date.now() - lastTouch > 30000) loadCatalog();
   }, 60000);
 
-  loadCatalog().then(route);
+  loadYtInfo().then(loadCatalog).then(route);
 
   window.TStreamApp = { get player() { return player; }, store: store };
 })();

@@ -85,6 +85,35 @@
       </details>
     </section>
 
+    <section class="card" id="ytcard">
+      <details id="ytbox">
+        <summary><h2>YouTube on the toy</h2></summary>
+        <p id="ytstatus" class="msg"></p>
+        <p class="hint">The toy's category menu has <b>YouTube</b>: search, and with your sign-in your <b>Home</b>
+          and <b>Subscriptions</b>. A tapped video starts after a few seconds while the Pi converts the rest. Videos
+          watched there stay on the Pi for a while (newest 3 GB) and play without internet under <b>Watched</b>.</p>
+        <h3>Sign in (once, on a computer)</h3>
+        <ol>
+          <li>Install a cookies.txt extension in Chrome or Firefox, for example <b>Get cookies.txt LOCALLY</b>.</li>
+          <li>Open a <b>private / incognito window</b> (allow the extension there) and sign in to
+            <b>youtube.com</b>.</li>
+          <li>In that window open <code>youtube.com/robots.txt</code>, close the other YouTube tab, and export the
+            cookies with the extension (Netscape format). It saves a file like <code>youtube.com_cookies.txt</code>.</li>
+          <li>Close the private window without signing out (signing out would cancel the Pi's sign-in too).</li>
+          <li>Send the file here (by AirDrop, email or Drive to this phone first), or open this page on the computer
+            with Tailscale on:</li>
+        </ol>
+        <input id="cookiefile" type="file" accept=".txt,text/plain" hidden>
+        <button id="cookiepick" class="primary" type="button">Choose the cookies file</button>
+        <button id="ytsignout" type="button" hidden>Sign the toy out of YouTube</button>
+        <p id="ytmsg" class="msg" role="status"></p>
+        <p class="hint">The file is your YouTube sign-in: it stays on the Pi (readable only by T-Stream) and is used
+          only to read your Home and Subscriptions lists; videos download without it. YouTube's rules don't allow
+          downloaders and it can sign out or flag an account it sees using one, so a separate Google account just for
+          the toy is safer. If <b>Home</b> on the toy says to sign in again, repeat these steps.</p>
+      </details>
+    </section>
+
     <section class="card" id="help">
       <details id="helpbox">
         <summary><h2>Help and settings</h2></summary>

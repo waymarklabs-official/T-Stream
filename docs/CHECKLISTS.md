@@ -89,3 +89,16 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
 - [ ] Time one conversion: a 10-minute YouTube cartoon from "Converting" to "On the toy" (note it in the report)
 - [ ] `tstream new-pin`: the phone asks for the PIN again
 
+## YouTube on the toy
+
+- [ ] On the add-videos page, **YouTube on the toy**: export cookies as described, send the file: "Signed in"
+- [ ] The toy's menu has **YouTube**; **Home** shows your feed (same videos as youtube.com when signed in), with pictures
+- [ ] **Subscriptions** and a **Search** (type with the toy's keyboard, Search key) both list videos
+- [ ] Tap a 10-minute cartoon: note the seconds until it plays (report); the seek bar shows the converted part growing
+- [ ] It plays to the end without stopping on home Wi-Fi; picture and sound stay together (also after **−10s**)
+- [ ] Tap another video while one is still converting: the new one starts; the first is gone from **Watched**
+- [ ] Back, tap the first video again after it finished: it starts at once (**Watched**)
+- [ ] On the toy's secret link away from home: Home, Search and playing work
+- [ ] On the hotspot (no internet): the YouTube tab says so and shows **Watched**; those videos play
+- [ ] **Sign the toy out of YouTube**: Home asks to sign in again; Search still works
+

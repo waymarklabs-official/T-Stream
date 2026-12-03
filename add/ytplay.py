@@ -1,0 +1,751 @@
+"""YouTube on the toy: the signed-in Home feed, Subscriptions and search, and
+videos that start playing while they are still being converted.
+
+Used by addserver.py, which serves it under /yt/api/ to the toy (home network,
+hotspot - where YouTube needs internet it doesn't have - and the toy's secret
+Funnel link).
+
+A tapped video:
+  1. yt-dlp reads its formats once (-J). Two downloads then run side by side
+     from that: the picture (480 on the short side, H.264 when YouTube has
+     it) and the sound (Opus or AAC), which the toy plays as it is, so
+     nothing waits for sound to be converted.
+  2. ffmpeg converts the picture while it is still downloading (it reads the
+     growing file) into the one video format this toy plays (H.264 or
+     MPEG-1). Every 4-second segment goes into the manifest as soon as it
+     exists, marked "growing".
+  3. The toy starts once the sound is complete and the first segments are
+     there; its player waits at the conversion edge if it ever catches up.
+Converted videos stay in site/media/yt/<kind>/<id>/ as a cache; the least
+recently watched go first when it grows past its size limit.
+"""
+
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import tempfile
+import threading
+import time
+import urllib.request
+from contextlib import contextmanager
+from fractions import Fraction
+
+YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
+FEEDS = {"home": ":ytrec", "subs": ":ytsubs"}
+FEED_MINUTES = 10
+SEARCH_MINUTES = 30
+LIST_MAX = 48                     # videos per feed or search
+CACHE_BYTES = int(os.environ.get("TSTREAM_YT_CACHE_BYTES") or 3 * 10 ** 9)  # kept for replay
+THUMBS_MAX = 3000
+READY_SEGMENTS = 2                # 8 s converted ahead before the toy starts
+MAX_SECONDS = 4 * 3600
+KINDS = ("h264", "mpeg1")
+AUDIO = {  # what the toy can play -> how YouTube's sound is kept (no re-encoding)
+    # Opus from YouTube's WebM, copied into Ogg: the format the library's videos use
+    "opus": {"ext": ".opus", "mime": "audio/ogg; codecs=opus", "sort": "opus", "src_ext": ("webm",),
+             "copy": ["-f", "ogg"]},
+    "mp4": {"ext": ".m4a", "mime": 'audio/mp4; codecs="mp4a.40.2"', "sort": "aac", "src_ext": ("m4a", "mp4")},
+}
+AUDIO_NAMES = ("opus", "mp4", "mp3")
+
+
+class RWLock:
+    """Many yt-dlp runs at once (a download, a search...), but an update of
+    yt-dlp itself runs alone."""
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.readers = 0
+        self.writer = False
+
+    @contextmanager
+    def shared(self):
+        with self.cond:
+            while self.writer:
+                self.cond.wait()
+            self.readers += 1
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.readers -= 1
+                self.cond.notify_all()
+
+    @contextmanager
+    def exclusive(self):
+        with self.cond:
+            while self.writer or self.readers:
+                self.cond.wait()
+            self.writer = True
+        try:
+            yield
+        finally:
+            with self.cond:
+                self.writer = False
+                self.cond.notify_all()
+
+
+def clean_query(q):
+    q = re.sub(r"[\x00-\x1f\x7f]+", " ", str(q or "")).strip()
+    return q[:100]
+
+
+class YouTube:
+    def __init__(self, app, Http, friendly_error, ytdlp_broken):
+        self.app = app
+        self.Http = Http
+        self.friendly_error = friendly_error
+        self.ytdlp_broken = ytdlp_broken
+        self.dir = os.path.join(app.media, "yt")
+        self.work = os.path.join(app.incoming, ".yt")
+        self.thumbs = os.path.join(app.state, "yt-thumbs")
+        self.cookies = os.path.join(app.state, "youtube-cookies.txt")
+        self.index_path = os.path.join(app.state, "yt-cache.json")
+        for d in (self.dir, self.thumbs):
+            os.makedirs(d, exist_ok=True)
+        shutil.rmtree(self.work, ignore_errors=True)  # a restart interrupted these
+        os.makedirs(self.work, exist_ok=True)
+        self.lock = threading.Lock()
+        self.cache = self.app_read(self.index_path, {})
+        self.lists = {}   # url -> (time, items)
+        self.build = None
+        self._drop_unfinished()
+
+    def app_read(self, path, default):
+        try:
+            with open(path) as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            return default
+
+    def save_cache(self):
+        with self.lock:
+            tmp = "%s.%d.tmp" % (self.index_path, os.getpid())
+            with open(tmp, "w") as f:
+                json.dump(self.cache, f, indent=1)
+            os.replace(tmp, self.index_path)
+
+    def _drop_unfinished(self):
+        """Builds a restart cut off: their files go (the next tap starts over)."""
+        for key in [k for k, v in self.cache.items() if not v.get("complete")]:
+            shutil.rmtree(os.path.join(self.dir, key), ignore_errors=True)
+            del self.cache[key]
+        for kind in KINDS:
+            d = os.path.join(self.dir, kind)
+            if os.path.isdir(d):
+                for vid in os.listdir(d):
+                    if "%s/%s" % (kind, vid) not in self.cache:
+                        shutil.rmtree(os.path.join(d, vid), ignore_errors=True)
+        self.save_cache()
+
+    # --------------------------------------------------------------- info ---
+    def info(self):
+        return {"enabled": bool(self.app.ytdlp_cmd()), "signedIn": os.path.exists(self.cookies)}
+
+    def signed_in_since(self):
+        try:
+            return int(os.stat(self.cookies).st_mtime)
+        except OSError:
+            return None
+
+    def set_cookies(self, text):
+        """The cookies.txt a parent exported from a signed-in browser."""
+        text = text.lstrip("\ufeff").replace("\r\n", "\n")
+        lines = []
+        for l in text.split("\n"):
+            if l.startswith("#HttpOnly_"):  # how exporters mark the sign-in cookies, not a comment
+                l = l[len("#HttpOnly_"):]
+            if l.strip() and not l.startswith("#"):
+                lines.append(l)
+        names = {l.split("\t")[5] for l in lines if l.count("\t") >= 6 and "youtube.com" in l.split("\t")[0]}
+        if not lines or not names:
+            raise self.Http(400, "That isn't a cookies.txt with YouTube cookies. Export it from youtube.com "
+                            "(signed in) with a cookies.txt browser extension.")
+        if not names & {"SAPISID", "__Secure-3PAPISID", "__Secure-1PSID", "__Secure-3PSID", "LOGIN_INFO"}:
+            raise self.Http(400, "These YouTube cookies are from a browser that isn't signed in. Sign in to YouTube "
+                            "first, then export them again.")
+        fd = os.open(self.cookies + ".tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(text if text.startswith("# Netscape") else "# Netscape HTTP Cookie File\n" + text)
+        os.replace(self.cookies + ".tmp", self.cookies)
+        with self.lock:
+            self.lists = {}
+        return {"ok": True}
+
+    def sign_out(self):
+        try:
+            os.remove(self.cookies)
+        except OSError:
+            pass
+        with self.lock:
+            self.lists = {}
+        return {"ok": True}
+
+    # ------------------------------------------------------------ browsing ---
+    def feed(self, name):
+        if name not in FEEDS:
+            raise self.Http(404, "not found")
+        if not os.path.exists(self.cookies):
+            raise self.Http(403, "Sign in to YouTube first: on the Add videos page (phone), Help and settings.")
+        return self._list(FEEDS[name], FEED_MINUTES, use_cookies=True)
+
+    def search(self, q):
+        q = clean_query(q)
+        if not q:
+            return {"items": []}
+        # without the sign-in: the account is used for its Home and Subscriptions lists only
+        return self._list("ytsearch%d:%s" % (LIST_MAX, q), SEARCH_MINUTES, use_cookies=False)
+
+    def _list(self, url, minutes, use_cookies):
+        with self.lock:
+            hit = self.lists.get(url)
+        if hit and time.time() - hit[0] < minutes * 60:
+            return {"items": hit[1]}
+        if not self.app.ytdlp_cmd():
+            raise self.Http(503, "The YouTube downloader is not installed on the Pi yet (tstream update).")
+        args = ["--ignore-config", "--flat-playlist", "-J", "-I", ":%d" % LIST_MAX,
+                "--cache-dir", os.path.join(self.app.state, "yt-dlp-cache")]
+        with self._cookie_copy(use_cookies) as jar:
+            if jar:
+                args += ["--cookies", jar]
+            try:
+                p = self.app.run_ytdlp(args + ["--", url], timeout=120)
+            except subprocess.TimeoutExpired:
+                raise self.Http(504, "YouTube took too long to answer. Try again.")
+        low = p.stderr.lower()
+        if url in FEEDS.values() and ("no longer valid" in low or (p.returncode != 0 and any(
+                w in low for w in ("sign in", "log in", "login", "--cookies")))):
+            raise self.Http(403, "YouTube signed the toy out. Sign in again on the Add videos page (phone), "
+                            "under YouTube on the toy.")
+        if p.returncode != 0:
+            raise self.Http(502, self.friendly_error(p.stderr))
+        try:
+            info = json.loads(p.stdout)
+        except ValueError:
+            raise self.Http(502, "YouTube's answer could not be read.")
+        items = []
+        for e in info.get("entries") or []:
+            vid = e.get("id")
+            if not vid or not YT_ID.match(str(vid)):
+                continue
+            if e.get("live_status") in ("is_live", "is_upcoming", "post_live") or e.get("is_live"):
+                continue  # live streams: not yet
+            items.append({"id": vid, "title": str(e.get("title") or "")[:200],
+                          "channel": str(e.get("channel") or e.get("uploader") or "")[:100],
+                          "duration": e.get("duration"),
+                          "thumb": "yt/api/thumb/%s.jpg" % vid})
+        with self.lock:
+            self.lists[url] = (time.time(), items)
+            for old in sorted(self.lists, key=lambda u: self.lists[u][0])[:-30]:
+                del self.lists[old]
+        return {"items": items}
+
+    @contextmanager
+    def _cookie_copy(self, use):
+        """yt-dlp writes its cookie jar back when it exits; several at once
+        would garble the parent's file, so each run gets its own copy."""
+        if not use or not os.path.exists(self.cookies):
+            yield None
+            return
+        fd, path = tempfile.mkstemp(prefix="yt-cookies-")
+        try:
+            with os.fdopen(fd, "wb") as f, open(self.cookies, "rb") as src:
+                shutil.copyfileobj(src, f)
+            yield path
+        finally:
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+
+    def thumb(self, vid):
+        if not YT_ID.match(vid):
+            raise self.Http(404, "not found")
+        path = os.path.join(self.thumbs, vid + ".jpg")
+        old = None
+        try:
+            with open(path, "rb") as f:
+                old = f.read()
+            if time.time() - os.stat(path).st_mtime < 7 * 86400:
+                return old
+        except OSError:
+            pass
+        url = "https://i.ytimg.com/vi/%s/mqdefault.jpg" % vid
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "T-Stream"})
+            with urllib.request.urlopen(req, timeout=15) as r:
+                data = r.read(300 * 1024)
+        except Exception:
+            if old:
+                return old  # no internet (the car): the old picture will do
+            raise self.Http(502, "no picture")
+        tmp = path + ".tmp"
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+        if secrets.randbelow(50) == 0:  # now and then: keep the newest pictures only
+            names = sorted(os.listdir(self.thumbs), key=lambda n: os.stat(os.path.join(self.thumbs, n)).st_mtime)
+            for n in names[:-THUMBS_MAX]:
+                try:
+                    os.remove(os.path.join(self.thumbs, n))
+                except OSError:
+                    pass
+        return data
+
+    # ------------------------------------------------------------ playing ---
+    def play(self, vid, kind, audio_ok):
+        """Starts converting this video for the toy, or joins the build that
+        is already doing it; returns its status."""
+        if not YT_ID.match(str(vid)) or kind not in KINDS:
+            raise self.Http(400, "bad video")
+        audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
+        key = "%s/%s" % (kind, vid)
+        with self.lock:
+            b = self.build
+            if b and b.key == key and b.state != "failed":
+                return b.status()
+            have = self._cached(vid, kind, audio_ok)
+            if have:
+                self.cache[have]["last"] = int(time.time())
+                ready = {"state": "ready", "pct": 100, "manifest": self.manifest_url(have)}
+            else:
+                ready = None
+                if b and b.state not in ("done", "failed"):
+                    b.cancel()  # one at a time: a new tap means the child chose something else
+                self.build = b = Build(self, vid, kind, audio_ok)
+        if ready:
+            self.save_cache()
+            return ready
+        b.start()
+        return b.status()
+
+    def _cached(self, vid, kind, audio_ok):
+        """A finished copy this toy can play (under self.lock): its own kind,
+        or MPEG-1, which plays everywhere."""
+        for k in (kind, "mpeg1") if kind != "mpeg1" else (kind,):
+            key = "%s/%s" % (k, vid)
+            entry = self.cache.get(key)
+            if entry and entry.get("complete") and entry.get("audio", "mp3") in audio_ok and \
+                    os.path.exists(os.path.join(self.dir, key, "manifest.json")):
+                return key
+        return None
+
+    def status(self, vid, kind):
+        key = "%s/%s" % (kind, vid)
+        with self.lock:
+            b = self.build
+            entry = self.cache.get(key)
+        if b and b.key == key:
+            return b.status()
+        if entry and entry.get("complete"):
+            return {"state": "ready", "pct": 100, "manifest": self.manifest_url(key)}
+        return {"state": "none"}
+
+    def watched(self, kind, audio_ok):
+        """The videos already converted for this toy, last watched first: they
+        play without internet (the car hotspot)."""
+        audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
+        items, seen = [], set()
+        with self.lock:
+            entries = sorted(self.cache.items(), key=lambda kv: -kv[1].get("last", 0))
+            for key, e in entries:
+                vid = key.split("/", 1)[1]
+                if vid in seen or not self._cached(vid, kind if kind in KINDS else "mpeg1", audio_ok):
+                    continue
+                seen.add(vid)
+                items.append({"id": vid, "title": e.get("title", ""), "channel": e.get("channel", ""),
+                              "duration": e.get("duration"), "thumb": "yt/api/thumb/%s.jpg" % vid})
+        return {"items": items}
+
+    def manifest_url(self, key):
+        m = self.app_read(os.path.join(self.dir, key, "manifest.json"), {})
+        return "media/yt/%s/manifest.json?v=%s" % (key, m.get("v", ""))
+
+    def make_room(self, need):
+        """Drops the least recently watched videos until the cache is under its
+        limit and `need` more bytes fit on the card."""
+        with self.lock:
+            keys = sorted((k for k, v in self.cache.items() if v.get("complete")),
+                          key=lambda k: self.cache[k].get("last", 0))
+            total = sum(v.get("bytes", 0) for v in self.cache.values())
+        for k in keys:
+            free = shutil.disk_usage(self.dir).free
+            if total <= CACHE_BYTES and free >= need:
+                break
+            entry = self.cache.get(k, {})
+            if time.time() - entry.get("last", 0) < 600:
+                continue  # may be playing right now
+            total -= entry.get("bytes", 0)
+            shutil.rmtree(os.path.join(self.dir, k), ignore_errors=True)
+            with self.lock:
+                self.cache.pop(k, None)
+        self.save_cache()
+        free = shutil.disk_usage(self.dir).free
+        if free < need:
+            raise self.Http(507, "The Pi's memory card is too full for this video. Remove some videos from the "
+                            "toy (Add videos page, On the toy).")
+
+
+def dir_bytes(path):
+    total = 0
+    for d, _, files in os.walk(path):
+        for n in files:
+            try:
+                total += os.lstat(os.path.join(d, n)).st_size
+            except OSError:
+                pass
+    return total
+
+
+class Build:
+    """One YouTube video converted for one toy while it plays."""
+
+    def __init__(self, yt, vid, kind, audio_ok):
+        self.yt = yt
+        self.app = yt.app
+        self.vid = vid
+        self.kind = kind
+        self.audio_ok = audio_ok
+        self.key = "%s/%s" % (kind, vid)
+        self.out = os.path.join(yt.dir, kind, vid)
+        self.stamp = secrets.token_hex(4)
+        self.work = os.path.join(yt.work, "%s-%s-%s" % (kind, vid, self.stamp))
+        self.state = "starting"
+        self.pct = 0
+        self.error = None
+        self.title = ""
+        self.channel = ""
+        self.duration = None
+        self.audio = None
+        self.track = None
+        self.cancelled = False
+        self.procs = []
+        self.plock = threading.Lock()
+        self.mlock = threading.Lock()   # manifest writes (picture and sound threads)
+        self.first_error = None
+
+    def status(self):
+        s = {"state": self.state, "pct": self.pct, "title": self.title}
+        if self.state in ("ready", "done"):
+            s["manifest"] = "media/yt/%s/manifest.json?v=%s" % (self.key, self.stamp)
+            s["state"] = "ready"
+        if self.error:
+            s["error"] = self.error
+        return s
+
+    def start(self):
+        threading.Thread(target=self.run, daemon=True).start()
+
+    def cancel(self):
+        self.cancelled = True
+        self._kill()
+
+    def _fail(self, e):
+        """The first thing that went wrong is what the toy is told; the rest stops."""
+        with self.plock:
+            if self.first_error is None:
+                self.first_error = e
+        self._kill()
+
+    def _kill(self):
+        with self.plock:
+            for p in self.procs:
+                if p.poll() is None:
+                    try:
+                        p.kill()
+                    except OSError:
+                        pass
+
+    def _spawn(self, cmd, **kw):
+        with self.plock:
+            if self.cancelled:
+                raise RuntimeError("cancelled")
+            p = subprocess.Popen(cmd, **kw)
+            self.procs.append(p)
+            return p
+
+    def run(self):
+        error = None
+        try:
+            for attempt in (1, 2):
+                self._clear()
+                os.makedirs(self.work)
+                try:
+                    with self.app.ytdlp_lock.shared():  # no yt-dlp update in the middle
+                        self._run()
+                    return
+                except YtdlpError as e:
+                    self._kill()
+                    if attempt == 1 and self.yt.ytdlp_broken(str(e)) and not self.cancelled:
+                        self.app.ytdlp_update(force=True)  # YouTube changed something: newest yt-dlp, once more
+                        continue
+                    raise RuntimeError(self.yt.friendly_error(str(e)))
+        except Exception as e:
+            error = e
+        finally:
+            self._kill()
+            shutil.rmtree(self.work, ignore_errors=True)
+            if error is not None:
+                self._clear()
+                if not self.cancelled:
+                    self.app.log("youtube %s failed: %s" % (self.vid, error))
+                    self.error = str(error)[:300]
+                    self.state = "failed"  # last: a new tap of this video may start over now
+
+    def _clear(self):
+        """Removes what this build wrote, and nothing of another build of the
+        same video that may have started since (taps A, B, A quickly)."""
+        shutil.rmtree(os.path.join(self.out, self.stamp), ignore_errors=True)
+        path = os.path.join(self.out, "manifest.json")
+        if self.yt.app_read(path, {}).get("v") in (self.stamp, None):
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+        with self.yt.lock:
+            if self.yt.cache.get(self.key, {}).get("v") == self.stamp:
+                del self.yt.cache[self.key]
+        try:
+            os.rmdir(self.out)  # only when empty
+        except OSError:
+            pass
+
+    def _run(self):
+        prep = self.app.prep
+        cfg = self.app.config()
+        # 1. formats (once): a small picture the Pi decodes fast, and sound the toy plays as it is
+        acodecs = [AUDIO[a]["sort"] for a in self.audio_ok if a in AUDIO] or ["opus"]
+        h = int(cfg["height"])
+        args = ["--ignore-config", "-J", "--no-playlist", "--no-warnings",
+                "--cache-dir", os.path.join(self.app.state, "yt-dlp-cache"),
+                "-f", "bv*+ba/b", "-S", "res:%d,vcodec:h264,acodec:%s" % (h, acodecs[0]),
+                "--", "https://www.youtube.com/watch?v=" + self.vid]
+        p = self.app.run_ytdlp(args, timeout=180)
+        if p.returncode != 0:
+            raise YtdlpError(p.stderr)
+        info = json.loads(p.stdout)
+        if info.get("is_live") or info.get("live_status") in ("is_live", "is_upcoming"):
+            raise RuntimeError("Live streams can't be played yet.")
+        self.title = str(info.get("title") or "")[:200]
+        self.channel = str(info.get("channel") or info.get("uploader") or "")[:100]
+        self.duration = float(info.get("duration") or 0) or None
+        if not self.duration or self.duration > MAX_SECONDS:
+            raise RuntimeError("This video is too long (over 4 hours) or has no length.")
+        formats = info.get("requested_formats") or [info]
+        video = next((f for f in formats if f.get("vcodec") not in (None, "none")), None)
+        sound = next((f for f in formats if f.get("acodec") not in (None, "none") and f is not video), None)
+        if video is None:
+            raise RuntimeError("This video has no picture.")
+        info_path = os.path.join(self.work, "info.json")
+        with open(info_path, "w") as f:
+            json.dump(info, f)
+
+        tcfg = dict(cfg, videoTracks=[self.kind])
+        size = sum(int(f.get("filesize") or f.get("filesize_approx") or 0) for f in formats)
+        self.yt.make_room(size + prep.space_needed(tcfg, self.duration, 0))
+        self.state, self.pct = "downloading", 0
+
+        # 2. both downloads at once, from the formats read above
+        def download(fmt, name):
+            log = open(os.path.join(self.work, name + ".log"), "w+")
+            cmd = self.app.ytdlp_cmd() + [
+                "--ignore-config", "--load-info-json", info_path, "-f", fmt["format_id"], "--no-part",
+                "--no-mtime", "--no-warnings", "--retries", "10", "--socket-timeout", "30",
+                "--cache-dir", os.path.join(self.app.state, "yt-dlp-cache"),
+                "-o", os.path.join(self.work, name + ".%(ext)s")]
+            proc = self._spawn(cmd, stdout=subprocess.DEVNULL, stderr=log, stdin=subprocess.DEVNULL,
+                               env=self.app.ytdlp_env())
+            return proc, log
+
+        vproc, vlog = download(video, "video")
+        aproc = alog = None
+        if sound is not None:
+            aproc, alog = download(sound, "audio")
+        vpath = os.path.join(self.work, "video.%s" % video.get("ext", "mp4"))
+        os.makedirs(os.path.join(self.out, self.stamp, self.kind), exist_ok=True)
+        sounder = threading.Thread(target=self._sound_worker, args=(aproc, alog, sound, vproc, vpath),
+                                   daemon=True)
+        sounder.start()
+
+        # 3. convert the picture while it downloads
+        src_fps = Fraction(str(video.get("fps") or 30)).limit_denominator(1001)
+        fps = prep.choose_fps(src_fps, cfg["maxFps"])
+        gop = prep.keyframe_interval(cfg, fps)
+        # "PTS": no shift; YouTube's picture and sound both start at 0, and
+        # the fps filter starts the picture at exactly 0
+        chain = prep.video_chain("0:v:0", "PTS", cfg, fps)
+        errf = tempfile.TemporaryFile()
+        ff = self._spawn(prep.FF_HEAD + ["-i", "pipe:0", "-filter_complex", chain + "[v]", "-map", "[v]",
+                                         "-an", "-sn", "-dn"] + prep.NO_META
+                         + prep.video_codec_args(self.kind, cfg, gop) + ["-f", "matroska", "pipe:1"],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf)
+        expected = video.get("filesize") or video.get("filesize_approx") or 0
+        feeder = threading.Thread(target=self._feed, args=(vpath, vproc, ff, expected), daemon=True)
+        feeder.start()
+        vdir = os.path.join(self.out, self.stamp, self.kind)
+        total_segments = max(1, int(self.duration // float(cfg["segmentSeconds"])))
+
+        def segment_done(track):
+            track["dir"] = "%s/%s" % (self.stamp, self.kind)
+            self.track = track
+            if self.state != "downloading":
+                self.pct = min(99, int(len(track["segments"]) * 100 / total_segments))
+            self._publish(growing=True)
+
+        track = None
+        try:
+            track = prep.cvs.packetize(ff.stdout, vdir, self.kind, fps, float(cfg["segmentSeconds"]),
+                                       log=self.app.log, fmt="matroska", on_segment=segment_done)
+        except Exception as e:
+            if vproc.poll() is not None and vproc.returncode != 0:  # the download failed first
+                vlog.seek(0)
+                e = YtdlpError(vlog.read())
+            elif not isinstance(e, YtdlpError):
+                e = RuntimeError("Converting failed: %s" % e)
+            self._fail(e)
+        ff.wait()
+        feeder.join()
+        sounder.join()  # the sound may still be downloading
+        if self.cancelled:
+            raise RuntimeError("cancelled")
+        if self.first_error is not None:
+            raise self.first_error
+        if vproc.wait() != 0:
+            vlog.seek(0)
+            raise YtdlpError(vlog.read())
+        if ff.returncode != 0:
+            errf.seek(0)
+            raise RuntimeError("Converting failed: %s" % errf.read().decode("utf-8", "replace")[-300:])
+        if self.audio is None:
+            raise RuntimeError("This video has no sound the Pi can use.")
+        track["dir"] = "%s/%s" % (self.stamp, self.kind)
+        self.track = track
+        self._publish(growing=False)
+        with self.yt.lock:
+            self.yt.cache[self.key] = {"title": self.title, "channel": self.channel,
+                                       "duration": round(self.track["duration"], 3), "audio": self.audio["format"],
+                                       "bytes": dir_bytes(self.out), "complete": True,
+                                       "last": int(time.time()), "v": self.stamp}
+        self.yt.save_cache()
+        self.state, self.pct = "done", 100
+
+    def _feed(self, path, dl, ff, expected):
+        """Hands ffmpeg the picture as it downloads (yt-dlp writes it in order)."""
+        got = 0
+        try:
+            f = None
+            while f is None:
+                if os.path.exists(path):
+                    f = open(path, "rb")
+                elif dl.poll() is not None or self.cancelled:
+                    return
+                else:
+                    time.sleep(0.1)
+            with f:
+                while not self.cancelled:
+                    block = f.read(1 << 20)
+                    if block:
+                        ff.stdin.write(block)
+                        got += len(block)
+                        if self.state == "downloading" and expected:
+                            self.pct = min(99, int(got * 100 / expected))
+                        continue
+                    if dl.poll() is not None:
+                        rest = f.read()
+                        if rest:
+                            ff.stdin.write(rest)
+                        break
+                    time.sleep(0.1)
+        except (BrokenPipeError, OSError):
+            pass
+        finally:
+            try:
+                ff.stdin.close()
+            except OSError:
+                pass
+
+    def _sound_worker(self, aproc, alog, fmt, vproc, vpath):
+        try:
+            self._sound(aproc, alog, fmt, vproc, vpath)
+            self._publish(growing=True)
+        except Exception as e:
+            self._fail(e)
+
+    def _sound(self, aproc, alog, fmt, vproc, vpath):
+        """Once the sound has downloaded, puts it next to the picture: as it
+        is when the toy plays that format, else as MP3 (its own thread, so
+        the picture keeps converting meanwhile)."""
+        if aproc is not None:
+            if aproc.wait() != 0:
+                alog.seek(0)
+                raise YtdlpError(alog.read())
+            src = os.path.join(self.work, "audio.%s" % fmt.get("ext", "webm"))
+            ext = os.path.splitext(src)[1][1:]
+            for name in self.audio_ok:
+                a = AUDIO.get(name)
+                if a and ext in a["src_ext"] and fmt.get("acodec", "").split(".")[0] in ("opus", "mp4a"):
+                    dest = os.path.join(self.out, self.stamp, "audio" + a["ext"])
+                    if a.get("copy"):  # a new box for the same sound: a second for a whole film
+                        self._ffmpeg(["-i", src, "-vn", "-sn", "-dn", "-c:a", "copy"] + a["copy"] + [dest])
+                    else:
+                        shutil.move(src, dest)
+                    self.audio = {"format": name, "src": "%s/audio%s" % (self.stamp, a["ext"]),
+                                  "mime": a["mime"], "duration": self.duration}
+                    return
+        else:  # one file with both: its sound once it is all here
+            if vproc.wait() != 0:
+                return  # the picture's thread reports this
+            src = vpath
+        dest = os.path.join(self.out, self.stamp, "audio.mp3")
+        self._ffmpeg(["-i", src, "-vn", "-sn", "-dn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame",
+                      "-b:a", self.app.config()["mp3Bitrate"], dest])
+        self.audio = {"format": "mp3", "src": "%s/audio.mp3" % self.stamp, "mime": "audio/mpeg",
+                      "duration": self.duration}
+
+    def _ffmpeg(self, args):
+        p = self._spawn(self.app.prep.FF_HEAD + args[:-1] + self.app.prep.NO_META + args[-1:],
+                        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        _, err = p.communicate()
+        if p.returncode != 0:
+            raise RuntimeError("Converting the sound failed: %s" % err.decode("utf-8", "replace")[-300:])
+
+    def _publish(self, growing):
+        """Writes manifest.json; the toy may start once sound and the first
+        segments are in it."""
+        with self.mlock:
+            self._write_manifest(growing)
+
+    def _write_manifest(self, growing):
+        if self.audio is None or self.track is None or self.cancelled:
+            return
+        m = {
+            "format": 1,
+            "id": "yt-%s" % self.vid,
+            "title": self.title,
+            "category": "YouTube",
+            "duration": round(self.duration if growing else self.track["duration"], 6),
+            "v": self.stamp,
+            "audio": [self.audio],
+            "tracks": [self.track],
+            "thumb": None,
+            "live": False,
+            "growing": growing,
+            "youtube": self.vid,
+        }
+        path = os.path.join(self.out, "manifest.json")
+        tmp = "%s.%s.tmp" % (path, self.stamp)
+        with open(tmp, "w") as f:
+            json.dump(m, f)
+        os.replace(tmp, path)
+        if self.state in ("starting", "downloading", "converting") and \
+                (len(self.track["segments"]) >= READY_SEGMENTS or not growing):
+            self.state = "ready"
+        elif self.state == "downloading":
+            self.state = "converting"
+
+
+class YtdlpError(Exception):
+    pass

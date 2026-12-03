@@ -37,6 +37,8 @@ import unicodedata
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+import ytplay
+
 HERE = os.path.dirname(os.path.abspath(__file__))
 DEFAULT_ROOT = "/srv/canvas-player"
 
@@ -233,7 +235,7 @@ class App:
         self.fail_ip = {}
         self.pin_mtime = None
         self.sizes = (0, None)
-        self.ytdlp_lock = threading.RLock()  # one yt-dlp (or its update) at a time
+        self.ytdlp_lock = ytplay.RWLock()  # yt-dlp runs side by side; an update of it runs alone
         self.prep_quick_fails = 0
 
         self.jobs_path = os.path.join(self.state, "add-jobs.json")
@@ -255,6 +257,10 @@ class App:
                 j["state"], j["pct"] = "queued", 0
         self.cleanup_incoming()
         self.save_jobs()
+        self.yt = ytplay.YouTube(self, Http, friendly_error, ytdlp_broken)
+
+    def log(self, msg):
+        log(msg)
 
     # ------------------------------------------------------------ files ---
     def save_jobs(self):
@@ -563,7 +569,8 @@ class App:
             https_url = None
         return {"jobs": views, "categories": self.categories(), "category": self.prefs.get("category"),
                 "space": self.space(), "playlists": lists, "ytdlp": bool(self.ytdlp_cmd()),
-                "converting": bool(st.get("running")), "httpsUrl": https_url}
+                "converting": bool(st.get("running")), "httpsUrl": https_url,
+                "youtube": dict(self.yt.info(), since=self.yt.signed_in_since())}
 
     # ------------------------------------------------------------- prep ---
     def prep_running(self):
@@ -792,7 +799,7 @@ class App:
     def ytdlp_update(self, force=False):
         stamp = os.path.join(self.state, "yt-dlp-updated")
         updater = os.path.join(self.root, "bin", "yt-dlp-update.sh")
-        with self.ytdlp_lock:
+        with self.ytdlp_lock.exclusive():
             try:
                 if not force and time.time() - os.stat(stamp).st_mtime < YTDLP_UPDATE_HOURS * 3600:
                     return
@@ -863,7 +870,7 @@ class App:
         return None
 
     def run_ytdlp(self, args, timeout=None):
-        with self.ytdlp_lock:
+        with self.ytdlp_lock.shared():
             cmd = self.ytdlp_cmd() + args
             return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout,
                                   env=self.ytdlp_env(), encoding="utf-8", errors="replace")
@@ -944,6 +951,16 @@ class App:
             self.save(self.lists_path, self.playlists)
         return {"ok": True}
 
+    def update_loop(self):
+        """yt-dlp stays current without a tapped video waiting for the update."""
+        time.sleep(300)
+        while True:
+            try:
+                self.ytdlp_update()
+            except Exception as e:
+                log("update loop: %r" % e)
+            time.sleep(3600)
+
     def download_loop(self):
         while True:
             self.wake_dl.wait(30)
@@ -987,7 +1004,7 @@ class App:
         self.update(j, state="failed", error=friendly_error(err))
 
     def download_once(self, j):
-        with self.ytdlp_lock:
+        with self.ytdlp_lock.shared():
             return self._download_once(j)
 
     def _download_once(self, j):
@@ -1266,13 +1283,13 @@ class Handler(BaseHTTPRequestHandler):
                 return v
         return None
 
-    def send(self, code, body, ctype="application/json; charset=utf-8", headers=()):
+    def send(self, code, body, ctype="application/json; charset=utf-8", headers=(), cache="no-cache"):
         if not isinstance(body, bytes):
             body = json.dumps(body).encode()
         self.send_response(code)
         self.send_header("Content-Type", ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Cache-Control", cache)
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "DENY")
@@ -1381,6 +1398,8 @@ class Handler(BaseHTTPRequestHandler):
                            "(the command tstream on the Pi shows it).")
             u = urllib.parse.urlsplit(self.path)
             path = u.path
+            if path.startswith("/yt/api/"):
+                return self.youtube(method, path[8:], u)
             if not path.startswith("/add/"):
                 if path == "/add":
                     return self.send(301, b"", "text/plain", [("Location", "/add/")])
@@ -1446,6 +1465,12 @@ class Handler(BaseHTTPRequestHandler):
             m = re.match(r"^playlist/([A-Za-z0-9_-]{2,64})/stop$", api)
             if method == "POST" and m:
                 return self.send(200, app.stop_playlist(m.group(1)))
+            if method == "POST" and api == "youtube-cookies":
+                reader, _ = self.body_reader(2 * 1024 * 1024)
+                text = b"".join(reader).decode("utf-8", "replace")
+                return self.send(200, app.yt.set_cookies(text))
+            if method == "POST" and api == "youtube-signout":
+                return self.send(200, app.yt.sign_out())
             if method == "POST" and api == "key":
                 name = clean_name(self.json_body().get("name"), 60) or "Shortcut"
                 return self.send(200, {"key": app.new_session("key", name)})
@@ -1465,6 +1490,38 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(500, {"error": "Something went wrong on the Pi: %s" % e})
 
 
+def _youtube_route(self, method, api, u):
+    """The toy's YouTube tab (no PIN: the toy can't log in; on the internet
+    it is only reachable behind the toy's secret link)."""
+    yt = self.app.yt
+    q = urllib.parse.parse_qs(u.query)
+    if method == "GET" and api == "info":
+        return self.send(200, yt.info())
+    m = re.match(r"^feed/(home|subs)$", api)
+    if method == "GET" and m:
+        return self.send(200, yt.feed(m.group(1)))
+    if method == "GET" and api == "search":
+        return self.send(200, yt.search((q.get("q") or [""])[0]))
+    if method == "GET" and api == "watched":
+        return self.send(200, yt.watched((q.get("kind") or [""])[0], (q.get("audio") or [""])[0].split(",")))
+    m = re.match(r"^thumb/([A-Za-z0-9_-]{11})\.jpg$", api)
+    if method == "GET" and m:
+        return self.send(200, yt.thumb(m.group(1)), "image/jpeg", cache="public, max-age=86400")
+    m = re.match(r"^play/(h264|mpeg1)/([A-Za-z0-9_-]{11})$", api)
+    if method == "GET" and m:
+        return self.send(200, yt.status(m.group(2), m.group(1)))
+    if method == "POST" and api == "play":
+        if self.headers.get("X-TStream") != "1":
+            raise Http(403, "missing header")  # other web sites can't send it
+        d = self.json_body()
+        audio = d.get("audio") if isinstance(d.get("audio"), list) else []
+        return self.send(200, yt.play(str(d.get("id", "")), str(d.get("kind", "")), [str(a) for a in audio]))
+    raise Http(404, "not found")
+
+
+Handler.youtube = _youtube_route
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--root", default=os.environ.get("CANVAS_ROOT", DEFAULT_ROOT))
@@ -1477,7 +1534,7 @@ def main(argv=None):
         prep_dir = os.path.join(os.path.dirname(HERE), "prep")
     app = App(args.root, prep_dir, HERE)
     Handler.app = app
-    for target in (app.prep_loop, app.download_loop, app.playlist_loop):
+    for target in (app.prep_loop, app.download_loop, app.playlist_loop, app.update_loop):
         threading.Thread(target=target, daemon=True).start()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     server.daemon_threads = True

@@ -90,6 +90,33 @@ playing, but it can't be re-encoded after a settings change, and
 Open `http://<pi-address>/` on the toy, pick a category, tap a picture.
 Add that address to the toy's allowed sites in its parental settings.
 
+### YouTube on the toy
+
+The toy's category menu also has **YouTube**: **Home** and **Subscriptions**
+(your account's, once signed in), a **Search** box, and **Watched**. YouTube
+itself is never opened on the toy: the Pi reads the lists with yt-dlp and
+shows them in the T-Stream page, thumbnails included.
+
+- **Tap a video** and it starts after a few seconds. The Pi downloads it at
+  480p and converts it for this toy's decoder while it plays (4-second pieces,
+  one after another); the seek bar shows the part that isn't ready yet. If
+  playback ever catches up with the conversion, it waits a moment with a
+  spinner and goes on. The sound is YouTube's own, not re-encoded.
+- **Watched** keeps the last videos (3 GB, least recently watched go first) on
+  the Pi. They play again at once, and without internet: on the hotspot in the
+  car, the YouTube tab opens **Watched** by itself.
+- **Sign in** on the add-videos page under **YouTube on the toy**: export
+  `youtube.com` cookies once from a private browser window on a computer and
+  send the file. The sign-in is used for the Home and Subscriptions lists
+  only; search and downloads go without it. YouTube's rules don't allow
+  downloaders, and it may sign out or flag an account it sees using one: a
+  separate Google account for the toy is the safe choice. When the toy says to
+  sign in again, export again.
+- **Search is open YouTube search.** There is no filter beyond YouTube's own
+  ranking; if that isn't right for your child, don't sign in and don't show
+  the toy the tab (or ask for a "no search" switch).
+- Live streams and premieres are left out; videos over 4 hours are refused.
+
 ### 5. Away from home (Tailscale)
 
 Run `remote-on` on the Pi once (the Pi on a Wi-Fi with internet). It installs
@@ -99,7 +126,7 @@ and prints a secret link for the toy:
 to its allowed sites; nothing is installed on the toy. Anyone with that link
 can watch, so keep it private (`remote-on --new-link` replaces it,
 `remote-off` stops it). It also sets up the https add-videos address for your
-own Tailscale devices.
+own Tailscale devices. The YouTube tab works through the link too.
 
 ### 6. Offline (no internet, no router)
 

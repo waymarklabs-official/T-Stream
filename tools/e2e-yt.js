@@ -1,0 +1,282 @@
+#!/usr/bin/env node
+/*
+ * The toy's YouTube tab end to end, through the real Caddy config (run by
+ * tools/e2e-add.sh --yt, which starts Caddy, the add service and a fake
+ * YouTube from tools/test_yt.py):
+ *   sign-in on the phone page (cookies file), Home / Subscriptions / search /
+ *   Watched on the toy, a tapped video playing while it still downloads more
+ *   slowly than it plays (every frame checked against its number and the
+ *   sound), waiting at the conversion edge, replay from the Pi's cache, the
+ *   MPEG-1 path, the toy's secret Funnel link, sign-out, no outside requests.
+ *
+ *   node tools/e2e-yt.js BASE PIN ROOT FUNNEL_BASE KEY
+ */
+const { chromium } = require('playwright');
+const fs = require('fs');
+const path = require('path');
+
+const [base, pin, root, funnel, key] = process.argv.slice(2);
+const SECONDS = 24; // the fake YouTube video
+let passed = 0, failed = 0;
+function check(name, ok, detail) {
+  if (ok) { passed++; console.log('  ok    ' + name); } else { failed++; console.log('  FAIL  ' + name + '   ' + (detail || '')); }
+}
+const speed = (bps) => fs.writeFileSync(path.join(root, 'speed'), String(bps));
+
+function summarize(xs) {
+  if (!xs.length) return { n: 0 };
+  const s = xs.slice().sort((a, b) => a - b);
+  const q = (p) => s[Math.min(s.length - 1, Math.floor(p * s.length))];
+  return { n: s.length, min: +s[0].toFixed(1), p50: +q(0.5).toFixed(1), max: +s[s.length - 1].toFixed(1) };
+}
+
+// In the toy page: once the player exists, read the frame number off the
+// canvas after every draw, and sample the player's state.
+function installWatch() {
+  const layout = { srcH: 480, bits: 12, step: 60, size: 50 };
+  window.__rec = [];
+  window.__wrong = 0;
+  window.__states = [];
+  window.__avail = [];
+  const iv = setInterval(() => {
+    const p = window.TStreamApp.player;
+    if (!p || p.__watched) {
+      if (p) {
+        window.__states.push({ s: p.state, edge: p.edgeWait, growing: p.growing, t: p.currentTime, end: p.availableEnd() });
+        window.__avail.push(document.getElementById('scrub').style.getPropertyValue('--avail'));
+      }
+      return;
+    }
+    p.__watched = true;
+    let resumedAt = performance.now();
+    // the sound starting again (start, after each wait at the edge)
+    p.audio.addEventListener('play', () => { resumedAt = performance.now(); });
+    p.audio.addEventListener('playing', () => { resumedAt = performance.now(); });
+    const orig = p.onFrame.bind(p);
+    p.onFrame = function (h) {
+      const draw = h.draw;
+      h.draw = function () {
+        draw();
+        const c = p.backend.canvas;
+        const scale = c.height / layout.srcH;
+        const y = Math.round((20 + layout.size / 2) * scale);
+        let row;
+        const gl = p.backend.kind === 'mpeg1' && p.backend.rendererName === 'WebGL' ? c.getContext('webgl') : null;
+        if (gl) {
+          row = new Uint8Array(c.width * 4);
+          gl.readPixels(0, c.height - 1 - y, c.width, 1, gl.RGBA, gl.UNSIGNED_BYTE, row);
+        } else {
+          row = c.getContext('2d').getImageData(0, y, c.width, 1).data;
+        }
+        let n = 0;
+        for (let k = 0; k < layout.bits; k++) {
+          const x = Math.round((20 + k * layout.step + layout.size / 2) * scale);
+          if (row[x * 4 + 1] > 128) n |= 1 << k;
+        }
+        const expect = Math.round(h.ts * p.track.fps / 1e6) % (1 << layout.bits);
+        if (n !== expect) window.__wrong++;
+        const now = performance.now(), paused = p.audio.paused;
+        window.__rec.push({ ts: h.ts, n, expect, audio: p.audio.currentTime * 1e6, paused, sinceResume: now - resumedAt });
+      };
+      orig(h);
+    };
+  }, 30);
+}
+
+async function playToEnd(toy, title, label, backend) {
+  await toy.locator('#grid .card', { hasText: title }).first().click();
+  const prep = await toy.waitForFunction(() => {
+    const p = document.getElementById('prep');
+    return !p.hidden && document.getElementById('preptext').textContent;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check(label + ': "Getting it ready" while the Pi starts', /ready/.test(prep || ''), prep);
+  const t0 = Date.now();
+  await toy.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 60000, polling: 100 });
+  const startMs = Date.now() - t0;
+  const first = await toy.evaluate(() => {
+    const p = window.TStreamApp.player, s = p.stats();
+    return { growing: p.growing, backend: s.backend, avail: p.availableEnd(), dur: p.duration };
+  });
+  check(label + ': playing after ' + (startMs / 1000).toFixed(1) + ' s, while still converting (' +
+    first.avail.toFixed(0) + ' of ' + first.dur.toFixed(0) + ' s ready)', first.growing && first.avail < first.dur, JSON.stringify(first));
+  check(label + ': decoded with ' + backend, first.backend === backend, first.backend);
+  // played to the end: the app goes back to the YouTube grid by itself
+  await toy.waitForFunction(() => !document.getElementById('home').hidden, null, { timeout: 120000, polling: 250 });
+  const r = await toy.evaluate(() => ({ rec: window.__rec.splice(0), wrong: window.__wrong, states: window.__states.splice(0),
+    avail: window.__avail.splice(0) }));
+  // as in tools/e2e.js: steady playback strictly; the audio clock's start-up
+  // right after the sound resumes (after each wait at the edge) more loosely
+  const steady = r.rec.filter((x) => !x.paused && x.sinceResume > 300);
+  const startup = r.rec.filter((x) => !x.paused && x.sinceResume <= 300);
+  const sync = summarize(steady.map((x) => (x.audio - x.ts) / 1000));
+  const sync0 = summarize(startup.map((x) => (x.audio - x.ts) / 1000));
+  const edges = r.states.filter((s) => s.edge).length;
+  const lastTs = r.rec.length ? r.rec[r.rec.length - 1].ts / 1e6 : 0;
+  check(label + ': every frame drawn is the right one (' + r.rec.length + ' frames, last at ' + lastTs.toFixed(1) + ' s)',
+    r.wrong === 0 && r.rec.length > SECONDS * 30 * 0.8 && lastTs > SECONDS - 0.5, r.wrong + ' wrong');
+  const syncOk = sync.min > -15 && sync.max < 80 && sync0.min > -60 && sync0.max < 80;
+  check(label + ': picture in sync with the sound ' + JSON.stringify(sync), sync.min > -15 && sync.max < 80);
+  check(label + ': and in the first 0.3 s after each resume ' + JSON.stringify(sync0),
+    sync0.n > 0 && sync0.min > -60 && sync0.max < 80);
+  if (!syncOk || process.env.E2E_DEBUG) {
+    const out = [];
+    r.rec.forEach((x, i) => {
+      const d = (x.audio - x.ts) / 1000;
+      if (!x.paused && (d < (x.sinceResume > 300 ? -15 : -60) || d > 80)) {
+        out.push({ i, ts: +(x.ts / 1e6).toFixed(3), d: +d.toFixed(1),
+          around: r.rec.slice(Math.max(0, i - 3), i + 2).map((y) => [+(y.ts / 1e6).toFixed(3), +((y.audio - y.ts) / 1000).toFixed(1), y.paused ? 'P' : '']) });
+      }
+    });
+    console.log('    outliers:', JSON.stringify(out.slice(0, 6)));
+    console.log('    edge samples:', JSON.stringify(r.states.filter((x, i) => x.edge || (i > 0 && r.states[i - 1].edge)).slice(0, 8)));
+  }
+  check(label + ': waited at the conversion edge (download slower than playback), then went on',
+    edges > 0 && r.states.some((s, i) => i > 0 && r.states[i - 1].edge && !s.edge && s.s === 'playing'), edges + ' samples');
+  check(label + ': seek bar shows the part not converted yet', r.avail.some((a) => a && parseFloat(a) < 100), r.avail.slice(0, 3).join(' '));
+  check(label + ': finished converting before the end', r.states.some((s) => !s.growing));
+  await toy.evaluate(() => { window.__wrong = 0; });
+}
+
+(async () => {
+  const outside = [];
+  const browser = await chromium.launch({ args: ['--autoplay-policy=no-user-gesture-required'] });
+
+  console.log('sign-in on the phone page');
+  const phoneCtx = await browser.newContext({ viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true });
+  phoneCtx.on('request', (r) => { if (!/^(blob:)?http:\/\/127\.0\.0\.1[:/]|^data:/.test(r.url())) outside.push(r.url()); });
+  const phone = await phoneCtx.newPage();
+  const errors = [];
+  phone.on('pageerror', (e) => errors.push('phone: ' + e));
+  phone.on('dialog', (d) => d.accept());
+  await phone.goto(base + 'add/');
+  await phone.fill('#pin', pin);
+  await phone.click('#loginform button');
+  await phone.waitForSelector('#app:not([hidden])');
+  await phone.click('#ytbox summary');
+  check('phone: not signed in yet', /Not signed in/.test(await phone.textContent('#ytstatus')));
+  const jar = path.join(root, 'youtube.com_cookies.txt');
+  fs.writeFileSync(jar, '# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t1893456000\tSAPISID\tabc\n' +
+    '.youtube.com\tTRUE\t/\tTRUE\t1893456000\tLOGIN_INFO\txyz\n');
+  await phone.setInputFiles('#cookiefile', jar);
+  await phone.waitForFunction(() => /Signed in\./.test(document.getElementById('ytmsg').textContent));
+  await phone.waitForFunction(() => /^Signed in/.test(document.getElementById('ytstatus').textContent));
+  check('phone: cookies file sent, signed in', true);
+  check('phone: sign-out button shown', await phone.isVisible('#ytsignout'));
+  await phone.screenshot({ path: path.join(root, 'shot-yt-signin.png'), fullPage: true });
+
+  console.log('the toy\'s YouTube tab');
+  const thumbs = path.join(root, 'state', 'yt-thumbs');
+  fs.mkdirSync(thumbs, { recursive: true });
+  const jpg = fs.readFileSync(path.join(root, 'fake-media', 'thumb.jpg'));
+  for (const id of ['countvideo1', 'countvideo2']) fs.writeFileSync(path.join(thumbs, id + '.jpg'), jpg);
+  const toyCtx = await browser.newContext({ viewport: { width: 1024, height: 600 }, hasTouch: true });
+  toyCtx.on('request', (r) => { if (!/^(blob:)?http:\/\/127\.0\.0\.1[:/]|^data:/.test(r.url())) outside.push(r.url()); });
+  await toyCtx.addInitScript(installWatch);
+  const toy = await toyCtx.newPage();
+  toy.on('pageerror', (e) => errors.push('toy: ' + e));
+  toy.on('console', (m) => { if (m.type() === 'error' && !/404|502|403/.test(m.text())) errors.push('toy console: ' + m.text()); });
+  await toy.goto(base);
+  await toy.waitForFunction(() => [...document.getElementById('category').options].some((o) => o.text === 'YouTube'));
+  check('YouTube in the category menu', true);
+  // no library videos on this test Pi: YouTube is the only entry, so it shows without a menu
+  check('only YouTube: no menu, its tab shown', !(await toy.isVisible('#category')) && await toy.isVisible('#ytbar'));
+  await toy.waitForSelector('#grid .card');
+  const names = await toy.$$eval('#grid .card .name', (n) => n.map((x) => x.textContent));
+  check('Home feed on the toy (live stream left out)', JSON.stringify(names) === '["Counting Song","Counting Song 2"]', JSON.stringify(names));
+  check('Home tab marked, Subscriptions offered', await toy.$eval('#yt-home', (b) => b.classList.contains('on')) &&
+    await toy.isVisible('#yt-subs'));
+  check('thumbnails from the Pi', await toy.$eval('#grid img', (i) => i.complete && i.naturalWidth > 0));
+  check('channel shown', (await toy.textContent('#grid .card .channel')) === 'Fake Kids');
+  await toy.screenshot({ path: path.join(root, 'shot-yt-home.png') });
+
+  console.log('tap a video: plays while the Pi converts the rest (H.264, WebCodecs)');
+  speed(100000); // 100 KB/s: slower than the video plays, so the player must wait now and then
+  await playToEnd(toy, 'Counting Song 2', 'H.264', 'webcodecs');
+  check('back on the YouTube grid after the end', await toy.isVisible('#ytbar') && (await toy.$$('#grid .card')).length === 2);
+
+  console.log('tap it again: from the Pi\'s cache');
+  speed(4000000);
+  const t1 = Date.now();
+  await toy.locator('#grid .card', { hasText: 'Counting Song 2' }).first().click();
+  await toy.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null, { timeout: 15000 });
+  const again = await toy.evaluate(() => window.TStreamApp.player.growing);
+  check('cached copy plays at once (' + ((Date.now() - t1) / 1000).toFixed(1) + ' s), complete', !again && Date.now() - t1 < 6000);
+  await toy.waitForTimeout(1500);
+  await toy.mouse.click(500, 300);
+  await toy.click('#back');
+  await toy.waitForSelector('#home:not([hidden])');
+  await toy.evaluate(() => { window.__rec.length = 0; window.__states.length = 0; window.__wrong = 0; });
+
+  console.log('search');
+  await toy.fill('#ytq', 'bus song');
+  await toy.press('#ytq', 'Enter');
+  await toy.waitForFunction(() => [...document.querySelectorAll('#grid .card .name')].some((n) => n.textContent === 'Result for bus song'));
+  check('search results on the toy (live one left out)', (await toy.$$('#grid .card')).length === 1);
+  check('no tab marked while searching', !(await toy.$$eval('.yttabs .tab.on', (t) => t.length)));
+
+  console.log('Watched');
+  await toy.click('#yt-watched');
+  await toy.waitForFunction(() => /Counting/.test(document.getElementById('grid').textContent));
+  const watched = await toy.$$eval('#grid .card .name', (n) => n.map((x) => x.textContent));
+  check('Watched lists the converted video', watched.length === 1 && watched[0] === 'Counting: Song 2', JSON.stringify(watched));
+
+  console.log('no internet (the car hotspot)');
+  fs.writeFileSync(path.join(root, 'offline'), '1');
+  await toy.click('#yt-subs');
+  await toy.waitForSelector('#ytnote:not([hidden])');
+  const note = await toy.textContent('#ytnote');
+  check('says there is no internet and opens Watched by itself', /internet/.test(note) &&
+    await toy.$eval('#yt-watched', (b) => b.classList.contains('on')), note);
+  await toy.waitForSelector('#grid .card');
+  check('the video already on the Pi is there to tap', (await toy.$$('#grid .card')).length === 1);
+  await toy.screenshot({ path: path.join(root, 'shot-yt-offline.png') });
+  fs.writeFileSync(path.join(root, 'offline'), '0');
+  await toy.close();
+
+  console.log('MPEG-1 toy (?backend=mpeg1)');
+  speed(100000);
+  const toy2 = await toyCtx.newPage();
+  toy2.on('pageerror', (e) => errors.push('toy2: ' + e));
+  await toy2.goto(base + '?backend=mpeg1');
+  await toy2.waitForSelector('#ytbar:not([hidden])'); // the menu remembers YouTube
+  await toy2.click('#yt-home');
+  await toy2.waitForSelector('#grid .card');
+  await playToEnd(toy2, 'Counting Song', 'MPEG-1', 'mpeg1');
+  const kinds = fs.readdirSync(path.join(root, 'site', 'media', 'yt'));
+  check('both kinds converted on the Pi', kinds.includes('h264') && kinds.includes('mpeg1'), kinds.join(' '));
+  await toy2.close();
+
+  console.log('the toy\'s secret Funnel link');
+  speed(4000000);
+  const toy3 = await toyCtx.newPage();
+  toy3.on('pageerror', (e) => errors.push('toy3: ' + e));
+  await toy3.goto(funnel + 'k/' + key + '/');
+  await toy3.waitForSelector('#ytbar:not([hidden])');
+  await toy3.click('#yt-home');
+  await toy3.waitForSelector('#grid .card');
+  check('YouTube tab works through the secret link', (await toy3.$$('#grid .card')).length === 2);
+  await toy3.locator('#grid .card', { hasText: 'Counting Song 2' }).first().click();
+  await toy3.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null, { timeout: 20000 });
+  check('and plays there', true);
+  const r1 = await toyCtx.request.get(funnel + 'yt/api/info', { failOnStatusCode: false });
+  check('Funnel port without the secret: /yt/ is 404', r1.status() === 404, r1.status());
+  await toy3.close();
+
+  console.log('signed out');
+  await phone.click('#ytsignout');
+  await phone.waitForFunction(() => /Not signed in/.test(document.getElementById('ytstatus').textContent));
+  const toy4 = await toyCtx.newPage();
+  await toy4.goto(base);
+  await toy4.waitForSelector('#ytbar:not([hidden])');
+  await toy4.click('#yt-home');
+  await toy4.waitForFunction(() => /sign in on the/.test(document.getElementById('message').textContent));
+  check('Home asks for the sign-in, Subscriptions hidden', !(await toy4.isVisible('#yt-subs')));
+  await toy4.screenshot({ path: path.join(root, 'shot-yt-signedout.png') });
+
+  check('no requests outside the Pi', outside.length === 0, outside.join(' '));
+  check('no page errors', errors.length === 0, errors.join(' | '));
+  await browser.close();
+  console.log('\n' + passed + ' passed, ' + failed + ' failed');
+  process.exit(failed ? 1 : 0);
+})().catch((e) => { console.error(e); process.exit(2); });

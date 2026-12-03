@@ -332,7 +332,11 @@
    *   onState(state), onError(err), onEnded()
    * }
    * Public API: load(url, startAt) -> Promise, play(), pause(), seek(t),
-   * resync(), currentTime, duration, paused, stats(), destroy()
+   * resync(), currentTime, duration, paused, availableEnd(), stats(), destroy()
+   *
+   * A manifest marked "growing" is still being converted (YouTube): the
+   * player re-reads it every 1.5 s, and if playback catches up with the
+   * conversion it pauses the sound ('buffering') until 3 s more are there.
    */
   function CanvasPlayer(opts) {
     var cfg = opts.config || {};
@@ -349,6 +353,9 @@
     this.feedSeg = -1;
     this.feedIdx = 0;
     this.feedDone = false;
+    this.growing = false;
+    this.edgeWait = false;    // sound paused because the conversion is not this far yet
+    this.lastPoll = 0;
     this.minTs = 0;
     this.epoch = 0;
     this.seekToken = 0;
@@ -371,6 +378,15 @@
     this._tick = this._tick.bind(this);
     this.rafId = raf(this._tick);
   }
+
+  // The video kind this device plays best, for videos converted on request
+  // (YouTube): 'h264' (WebCodecs) or 'mpeg1'. force: the ?backend= override.
+  CanvasPlayer.preferredKind = function (force) {
+    if (force === 'mpeg1' || brokenBackends.webcodecs) return Promise.resolve('mpeg1');
+    return WebCodecsBackend.supports({ codec: 'avc1.4D401F', width: 854, height: 480 }).then(function (ok) {
+      return ok ? 'h264' : 'mpeg1';
+    });
+  };
 
   var P = CanvasPlayer.prototype;
 
@@ -435,6 +451,9 @@
     return getJSON(manifestUrl).then(function (m) {
       alive();
       self.manifest = m;
+      self.manifestUrl = manifestUrl;
+      self.growing = !!m.growing;
+      self.lastPoll = nowMs();
       self.v = m.v ? '?v=' + encodeURIComponent(m.v) : '';
       self.duration = m.duration;
       var a = self._pickAudio(m.audio || []);
@@ -537,7 +556,9 @@
   P._attachAudio = function () {
     var self = this, a = this.audio;
     this._on(a, 'playing', function () { if (!self.seeking) self._setState('playing'); });
-    this._on(a, 'pause', function () { if (!self.seeking && self.state !== 'ended' && self.state !== 'error') self._setState('paused'); });
+    this._on(a, 'pause', function () {
+      if (!self.seeking && !self.edgeWait && self.state !== 'ended' && self.state !== 'error') self._setState('paused');
+    });
     this._on(a, 'waiting', function () { if (!self.seeking && !a.paused) self._setState('buffering'); });
     this._on(a, 'ended', function () {
       self._setState('ended');
@@ -658,8 +679,74 @@
     if (!this.track || this.feedSeg < 0) return 0;
     var segs = this.track.segments, i = this.feedSeg;
     while (i < segs.length && this.segCache[i] && this.segCache[i].data) i++;
-    var end = i < segs.length ? segs[i].start : this.duration;
+    var end = i < segs.length ? segs[i].start : this.availableEnd();
     return Math.max(0, end - this.clockUs() / 1e6);
+  };
+
+  // How far the video can play now: the end of the last converted segment
+  // while the manifest is growing.
+  P.availableEnd = function () {
+    if (!this.track) return 0;
+    if (!this.growing) return this.duration;
+    var segs = this.track.segments, last = segs[segs.length - 1];
+    return last ? Math.min(this.duration, last.start + last.dur) : 0;
+  };
+
+  // ---------------------------------------------------------- growing ---
+
+  P._poll = function () {
+    var self = this;
+    if (!this.growing || this.polling || nowMs() - this.lastPoll < 1500) return;
+    this.polling = true;
+    this.lastPoll = nowMs();
+    var url = this.manifestUrl + (this.manifestUrl.indexOf('?') < 0 ? '?' : '&') + 't=' + Date.now();
+    getJSON(url).then(function (m) {
+      self.polling = false;
+      self.lastPoll = nowMs();
+      if (self.destroyed || !self.growing || self.state === 'error') return;
+      if (m.v !== self.manifest.v) {
+        return self._fail(new Error('This video started over on the video box. Go back and tap it again.'));
+      }
+      var t = null, ts = m.tracks || [];
+      for (var i = 0; i < ts.length; i++) if (ts[i].dir === self.track.dir) t = ts[i];
+      if (!t) return;
+      var tr = self.track;
+      tr.segments = t.segments;
+      tr.frames = t.frames;
+      tr.duration = t.duration;
+      if (!m.growing) {
+        self.growing = false;
+        self.duration = m.duration;
+        var ad = self.audio.duration;
+        if (ad && isFinite(ad)) self.duration = Math.min(self.duration, ad) || self.duration;
+        if (self.feedSeg >= tr.segments.length) self._endFeed();
+      }
+      self.pump();
+    }, function (err) {
+      self.polling = false;
+      self.lastPoll = nowMs();
+      if (self.destroyed || !self.growing) return;
+      if (/HTTP 404/.test(err && err.message)) {
+        self._fail(new Error('This video is no longer on the video box (it could not be converted). ' +
+                             'Go back and tap it again.'));
+      } // anything else: Wi-Fi blip, try again in 1.5 s
+    });
+  };
+
+  // Pauses the sound just before the end of what is converted, and starts it
+  // again once 3 s more are there (or the conversion has finished).
+  P._edge = function (c) {
+    var ahead = this.availableEnd() - c / 1e6;
+    if (this.edgeWait) {
+      if (!this.growing || ahead > 3) {
+        this.edgeWait = false;
+        this.play();
+      }
+    } else if (this.growing && !this.audio.paused && !this.seeking && ahead < 0.4) {
+      this.edgeWait = true;
+      this.audio.pause();
+      this._setState('buffering');
+    }
   };
 
   // ---------------------------------------------------------- decoding ---
@@ -671,6 +758,7 @@
     var t0 = nowMs(), self = this;
     try {
       while (!this.feedDone) {
+        if (this.feedSeg >= this.track.segments.length) break; // not converted yet (growing)
         // Hardware decoders have a small pool of output pictures, so cap
         // queued + in-flight frames. While nothing is queued, keep feeding
         // (up to canAccept's limit) for decoders that buffer a few frames
@@ -708,13 +796,16 @@
   P._advanceSegment = function () {
     this.feedIdx = 0;
     this.feedSeg++;
-    if (this.feedSeg >= this.track.segments.length) {
-      this.feedSeg = this.track.segments.length - 1;
-      this.feedIdx = this.segCache[this.feedSeg] && this.segCache[this.feedSeg].data
-        ? this.segCache[this.feedSeg].data.frames.length : 0;
-      this.feedDone = true;
-      this.backend.flush();
-    }
+    // growing: wait here; pump() goes on once the manifest lists the next one
+    if (this.feedSeg >= this.track.segments.length && !this.growing) this._endFeed();
+  };
+
+  P._endFeed = function () {
+    this.feedSeg = this.track.segments.length - 1;
+    this.feedIdx = this.segCache[this.feedSeg] && this.segCache[this.feedSeg].data
+      ? this.segCache[this.feedSeg].data.frames.length : 0;
+    this.feedDone = true;
+    this.backend.flush();
   };
 
   // Called by the backend for every decoded picture.
@@ -824,7 +915,10 @@
   // for the new position is on screen, then playback continues.
   P._seekInternal = function (t, resume) {
     var self = this, a = this.audio, token = ++this.seekToken;
-    t = Math.max(0, Math.min(t, Math.max(0, this.duration - 0.2)));
+    var max = Math.max(0, this.duration - 0.2);
+    if (this.growing) max = Math.min(max, Math.max(0, this.availableEnd() - 1)); // not past the conversion
+    t = Math.max(0, Math.min(t, max));
+    this.edgeWait = false;
     this._resumeAfterSeek = resume;
     this.seeking = true;
     this._setState('seeking');
@@ -914,6 +1008,11 @@
 
     if (playing && nowMs() - this.cleanSince > 20000) this.errorRetried = false;
 
+    if (this.growing || this.edgeWait) {
+      this._poll();
+      this._edge(c);
+    }
+
     var n = nowMs();
     if (n - this.st.fpsStart >= 1000) {
       this.st.fps = this.st.fpsCount * 1000 / (n - this.st.fpsStart);
@@ -933,6 +1032,7 @@
       this._resumeAfterSeek = true; // play as soon as the seek lands
       return Promise.resolve();
     }
+    if (this.edgeWait) return Promise.resolve(); // plays by itself once more is converted
     var p;
     try { p = this.audio.play(); } catch (e) { p = Promise.reject(e); }
     if (!p || !p.then) return Promise.resolve();
@@ -944,12 +1044,17 @@
 
   P.pause = function () {
     this._resumeAfterSeek = false;
+    if (this.edgeWait) {
+      this.edgeWait = false;
+      this._setState('paused');
+    }
     if (this.audio && !this.audio.paused) this.audio.pause();
   };
 
   P.seek = function (t) {
     if (!this.backend || this.state === 'error') return Promise.resolve();
-    var resume = this.seeking ? this._resumeAfterSeek : !this.audio.paused || this.state === 'playing';
+    var resume = this.seeking ? this._resumeAfterSeek
+      : !this.audio.paused || this.state === 'playing' || this.edgeWait;
     return this._seekInternal(t, resume).catch(noop);
   };
 
@@ -983,6 +1088,8 @@
       preroll: this.st.preroll,
       queued: this.queue.length,
       bufferedSec: this.bufferedAhead(),
+      growing: this.growing,
+      availableEnd: this.availableEnd(),
       segmentsCached: Object.keys(this.segCache).length,
       resyncs: this.st.resyncs,
       autoResyncs: this.st.autoResyncs,

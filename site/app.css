@@ -86,6 +86,87 @@ img { -webkit-user-drag: none; pointer-events: none; }
   outline: none;
 }
 
+.topbar { flex-wrap: wrap; }
+
+.ytbar {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px 16px;
+  align-items: center;
+}
+
+.yttabs { display: flex; gap: 10px; flex-wrap: wrap; }
+
+.tab {
+  height: 48px;
+  padding: 0 20px;
+  font-size: 18px;
+  font-weight: 800;
+  background: var(--card);
+  border-radius: 24px;
+}
+
+.tab.on { background: var(--accent); color: #222; }
+
+.ytsearch {
+  flex: 1;
+  min-width: 220px;
+  display: flex;
+  gap: 8px;
+}
+
+.ytsearch input {
+  flex: 1;
+  min-width: 0;
+  height: 48px;
+  padding: 0 18px;
+  font: inherit;
+  font-size: 18px;
+  color: var(--text);
+  background: var(--bg2);
+  border: 3px solid var(--card);
+  border-radius: 24px;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+  -webkit-user-select: text;
+  user-select: text;
+}
+
+.ytsearch input:focus { border-color: var(--accent); }
+
+.ytsearch .go {
+  width: 56px;
+  height: 48px;
+  background: var(--accent);
+  color: #222;
+  border-radius: 24px;
+}
+
+.ytsearch .go svg { width: 26px; height: 26px; vertical-align: middle; }
+
+.ytnote {
+  margin: 16px 16px 0;
+  padding: 12px 16px;
+  font-size: 18px;
+  font-weight: 700;
+  color: var(--muted);
+  background: var(--bg2);
+  border-radius: 16px;
+}
+
+.card .channel {
+  display: block;
+  margin-top: -6px;
+  padding: 0 12px 12px;
+  font-size: 14px;
+  color: var(--muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 .grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(220px, 1fr));
@@ -200,6 +281,37 @@ img { -webkit-user-drag: none; pointer-events: none; }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 
+.prep {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  width: 320px;
+  max-width: calc(100% - 32px);
+  margin-top: 56px;
+  transform: translateX(-50%);
+  text-align: center;
+  font-size: 20px;
+  font-weight: 800;
+  text-shadow: 0 2px 6px #000;
+}
+
+.prep p { margin: 0 0 12px; }
+
+.prepbar {
+  height: 12px;
+  border-radius: 6px;
+  background: rgba(255, 255, 255, .25);
+  overflow: hidden;
+}
+
+.prepbar span {
+  display: block;
+  width: 0;
+  height: 100%;
+  background: var(--accent);
+  transition: width .4s ease;
+}
+
 .controls {
   position: absolute;
   inset: 0;
@@ -262,6 +374,9 @@ input[type=range]::-webkit-slider-runnable-track {
   height: 10px;
   border-radius: 5px;
   background: rgba(255, 255, 255, .35);
+  /* YouTube videos still converting: the part not ready yet is fainter */
+  background: linear-gradient(to right, rgba(255, 255, 255, .35) var(--avail, 100%),
+                              rgba(255, 255, 255, .1) var(--avail, 100%));
 }
 
 input[type=range]::-webkit-slider-thumb {

@@ -69,6 +69,8 @@ async function scenario(browser, label, url, title, layout) {
   const problems = [];
   page.on('console', m => {
     const t = m.text();
+    // yt/api/ belongs to the add service, which this test does not run (the toy then has no YouTube tab)
+    if (m.type() === 'error' && /\/yt\/api\//.test((m.location() || {}).url || '')) return;
     if (m.type() === 'error' || /garbage collected|VideoFrame/.test(t)) problems.push('console: ' + t);
   });
   page.on('pageerror', e => problems.push('pageerror: ' + e.message));

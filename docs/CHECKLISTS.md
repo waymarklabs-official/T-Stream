@@ -101,8 +101,9 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
 - [ ] On the toy's secret link away from home: Home, Search and playing work
 - [ ] On the hotspot (no internet): the YouTube tab says so and shows **Watched**; those videos play
 - [ ] **Sign the toy out of YouTube**: Home asks to sign in again; Search still works
-- [ ] Testing page: copy a clip to `/srv/canvas-player/test/video.mp4`, open the toy page with `?test`: it
-      converts and plays; first tap goes full screen; the debug box shows the source and conversion speed
+- [ ] Testing page: copy a clip to `/srv/canvas-player/test/`, open the toy page with `?test`: it converts and
+      plays the newest video there; first tap goes full screen; the debug box shows the source and conversion speed
+- [ ] Testing page with `?test=nothing.mkv`: the error lists the videos there; one tap on one plays it
 - [ ] Testing page with `yt=<a YouTube link>`: that video's title and picture; with `speed=200`: waits at the edge
 - [ ] Testing page while an ordinary MP4 is still being copied in: "Waiting for ... to be complete ... index at
       the end", then it plays live

@@ -225,7 +225,10 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
 - **Testing page:** the toy page with `?test` (see the README) is
   `TestBuild`, a `Build` that skips yt-dlp: `POST /yt/api/test {file, sound,
   kind, audio, speed, title, yt, thumb}` (`X-TStream` header) takes a file
-  from `ROOT/test/` (a bare name, nothing hidden) and runs the same
+  from `ROOT/test/` (a bare name, nothing hidden; without one, the newest
+  file with a video extension that has a picture or can't be read yet; a
+  missing one is a 404 whose `files` lists the videos there, newest first,
+  for the page to offer as buttons) and runs the same
   `_convert` (ffmpeg, `cvs.packetize`, growing manifest, `ready` at 2
   segments) and `_sound_file` into `site/media/yt/_test/<stamp>/`. With
   `speed` a copier process writes the file at that many KB/s and the feeder
@@ -267,6 +270,9 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   sound and without `sound` is waited for (state `waiting`, `wait` says
   why), then converted like a finished file: its silence needs its length.
   An MP4 whose index comes last is waited for the same way.
+  The page counts its own loads in `localStorage` (`testLoads`): at 4
+  within 30 s (a browser that reloads it by itself) it shows the count and
+  waits for a tap instead of starting yet another test.
 
 ## How prep runs FFmpeg
 
@@ -337,13 +343,15 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # sound from another file, titles and pictures, bad names, files still being
                         # copied (MP4 index last: waited for, then live), written with another sound
                         # (followed), recordings (MKV/Opus, TS/MP3) followed with their sound streamed
-                        # live: the stream grows, then is the finished file; every frame + beep
+                        # live: the stream grows, then is the finished file; every frame + beep;
+                        # no name: the newest video; a missing one lists the videos
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
                         # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
                         # the testing page (?test) the same way, full screen on the first tap, an MP4
                         # still being copied, a picture still being written, recordings with their
                         # own sound streamed live (MKV/Opus, TS/MP3): in sync, no skipping until
-                        # complete, then seeks with the finished sound
+                        # complete, then seeks with the finished sound; a missing file's list (one
+                        # tap plays one), a page loaded again and again waits for a tap
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

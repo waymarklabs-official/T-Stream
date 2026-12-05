@@ -127,17 +127,20 @@ scp clip.mp4 <user>@<pi-name>.local:/srv/canvas-player/test/video.mp4
 ```
 
 `http://<pi-address>/?test` (or the toy's secret link with `?test` after the last
-`/`) starts converting `video.mp4` from that folder as soon as the page loads,
+`/`) starts converting the newest video in that folder (the one copied or
+recorded last; a file with sound only doesn't count) as soon as the page loads,
 exactly as a tapped YouTube video, and plays it once the first 8 seconds are
 ready. The first tap goes full screen (browsers only allow that after a tap).
-Reload to run it again from the start. The debug box shows the file's streams,
+Reload to run it again from the start. If the page is loaded 4 times within 30
+seconds (the browser reloading it by itself), it waits for a tap instead of
+starting the test again each time, and says so. The debug box shows the file's streams,
 how fast it converted, when it became playable, and the usual sync numbers.
 
 Add these after `?test`, joined with `&`:
 
 | | |
 |---|---|
-| `test=<file>` | another file in the test folder (`?test=long.mkv`) |
+| `test=<file>` | that file in the test folder (`?test=long.mkv`). If it isn't there, the page lists the videos that are: tap one |
 | `title=<text>` | the title shown |
 | `yt=<video or link>` | a YouTube video's title and picture (`yt=https://youtu.be/...`) |
 | `thumb=<file or link>` | the picture: `cover.jpg`/`.png`/`.webp` in the test folder, or a YouTube video. Without it: `<name>.jpg` or `thumb.jpg` there, else a frame of the video |

@@ -458,6 +458,16 @@ def test_page(toy, root):
     st, j, _ = start({"file": "nothing.mp4"})
     check("a missing file -> says where, and what is there", st == 404 and tdir in j.get("error", "")
           and "video.mp4" in j.get("error", "") and "beeps.webm" in j.get("error", ""), (st, j))
+    # no name: the video written last; sound alone (beeps.webm, newest) and pictures don't count
+    now = time.time()
+    for i, n in enumerate(("video.mp4", "picture only.mkv", "beeps.webm", "cover.png")):
+        os.utime(os.path.join(tdir, n), (now - 300 + i * 60, now - 300 + i * 60))
+    check("... with the videos there, the last written first, to tap one",
+          j.get("files") == ["beeps.webm", "picture only.mkv", "video.mp4"], j.get("files"))
+    st, j, _ = start({"file": "", "speed": 1})
+    check("no file named: the video written last (picture only.mkv; beeps.webm is sound alone)",
+          st == 200 and j.get("file") == "picture only.mkv", (st, j))
+    os.utime(os.path.join(tdir, "video.mp4"), (now - 30, now - 30))
     st, j, _ = start({"yt": "not a link"})
     check("yt= that isn't YouTube -> 400", st == 400 and "yt=" in j.get("error", ""), (st, j))
     st, j, _ = start({"thumb": "cover.gif"})
@@ -465,13 +475,13 @@ def test_page(toy, root):
     st, j, _ = start({"speed": "fast"})
     check("speed= not a number -> 400", st == 400, (st, j))
 
-    # 1. the defaults (video.mp4), fed slowly like a download, YouTube's title and picture
+    # 1. the defaults (the newest video: video.mp4), fed slowly like a download, YouTube's title and picture
     with open(os.path.join(root, "state", "yt-thumbs", "testvideo01.jpg"), "wb") as f:
         f.write(b"\xff\xd8 youtube picture")
     size = os.path.getsize(os.path.join(tdir, "video.mp4"))
     kbs = max(1, size // 1024 // 10)  # 10 s to arrive, the conversion is faster
     st, j, _ = start({"file": "", "yt": "https://youtu.be/testvideo01?t=3", "speed": kbs})
-    check("started: video.mp4 by default", st == 200 and j.get("file") == "video.mp4"
+    check("started: the newest video (video.mp4) by default", st == 200 and j.get("file") == "video.mp4"
           and j.get("state") in ("starting", "downloading"), (st, j))
     first = {}
 

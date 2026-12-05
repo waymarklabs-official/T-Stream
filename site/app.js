@@ -210,6 +210,7 @@
         if (x.status >= 200 && x.status < 300 && j) return resolve(j);
         var err = new Error((j && j.error) || 'The video box answered ' + x.status);
         err.status = x.status;
+        err.data = j;
         reject(err);
       };
       x.onerror = x.ontimeout = function () {
@@ -383,13 +384,14 @@
   // audio=<sound file there>, speed=<KB/s the picture arrives at, like a
   // download>, backend=mpeg1, debug=0.
   function startTest() {
-    var file = params.test || 'video.mp4';
-    var item = { id: 'yt-test', test: true, title: params.title || file, duration: 0, thumb: '', manifest: null };
+    var file = params.test || ''; // none: the Pi takes the video written last
+    var item = { id: 'yt-test', test: true, title: params.title || file || 'Testing page', duration: 0, thumb: '',
+                 manifest: null };
     showPlayerScreen(item);
     $('poster').removeAttribute('src');
     $('poster').hidden = true;
     if (params.debug !== '0') $('debug').hidden = false;
-    showPrep(0, 'Converting ' + file + '...');
+    showPrep(0, file ? 'Converting ' + file + '...' : 'Looking for the newest video in the test folder...');
     var token = ++yt.prepToken, misses = 0, stamp = null;
     function alive() { return token === yt.prepToken && current === item; }
     function follow(s) {
@@ -436,8 +438,64 @@
       ytApi('POST', 'yt/api/test', {
         file: file, sound: params.audio || '', kind: kind, audio: ytAudio(), speed: +params.speed || 0,
         title: params.title || '', yt: params.yt || '', thumb: params.thumb || ''
-      }).then(follow, function (err) { if (alive()) prepFailed(err.message); });
+      }).then(follow, function (err) {
+        if (!alive()) return;
+        prepFailed(err.message);
+        if (err.data && err.data.files) showTestFiles(err.data.files);
+      });
     });
+  }
+
+  // The test file isn't there: the videos that are, to tap one (typing a
+  // file name on a toy is hard).
+  function showTestFiles(files) {
+    var box = $('errorfiles');
+    box.innerHTML = '';
+    files.slice(0, 30).forEach(function (name) {
+      var b = el('button', 'btn subtle', name);
+      b.addEventListener('click', function () { location.href = testUrl(name); });
+      box.appendChild(b);
+    });
+    box.hidden = !files.length;
+  }
+
+  function testUrl(name) {
+    var q = ['test=' + encodeURIComponent(name)];
+    for (var k in params) if (k !== 'test') q.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
+    return location.pathname + '?' + q.join('&') + '#/test';
+  }
+
+  // A browser that reloads the page by itself (a crash, a kid browser's own
+  // rules) would restart the test each time: the screen flashes and nothing
+  // ever plays. Several loads in a short time wait for a tap instead.
+  var testLoads = [];
+  function countTestLoad() {
+    var now = Date.now(), nav = '';
+    try { nav = performance.getEntriesByType('navigation')[0].type; } catch (e) { /* old browser */ }
+    testLoads = store.get('testLoads', []).filter(function (t) { return now - t < 30000; });
+    testLoads.push(now);
+    store.set('testLoads', testLoads);
+    testLoads.nav = nav;
+  }
+
+  function waitForTapToTest() {
+    var item = { id: 'yt-test', test: true, title: params.title || params.test || 'Testing page', duration: 0,
+                 thumb: '', manifest: null };
+    showPlayerScreen(item);
+    $('poster').removeAttribute('src');
+    $('poster').hidden = true;
+    if (params.debug !== '0') $('debug').hidden = false;
+    showPrep(0, 'This page was loaded ' + testLoads.length + ' times in the last 30 seconds (' +
+      (testLoads.nav || 'how: unknown') + '): is the browser reloading it by itself? Tap to start the test.');
+    $('spinner').hidden = true;
+    $('prepfill').parentNode.hidden = true;
+    var go = function () {
+      ['click', 'touchend', 'keydown'].forEach(function (t) { document.removeEventListener(t, go, true); });
+      store.set('testLoads', []);
+      $('prepfill').parentNode.hidden = false;
+      startTest(); // (replaces this screen)
+    };
+    ['click', 'touchend', 'keydown'].forEach(function (t) { document.addEventListener(t, go, true); });
   }
 
   function testLines(t) {
@@ -450,6 +508,7 @@
     out.push('         playable after ' + (t.readyAfter == null ? '-' : t.readyAfter.toFixed(1) + ' s') +
       '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : t.writing ? 'as it is written' : 'all at once'));
     var mb = ((t.size || 0) / 1e6).toFixed(1) + ' MB so far';
+    if (testLoads.length > 1) out.push('page     loaded ' + testLoads.length + ' times in 30 s (last: ' + (testLoads.nav || '?') + ')');
     if (t.state === 'waiting') {
       out.push('waiting  ' + t.file + ' is still being written (' + mb + ') and can only play once it is complete:');
       out.push('         ' + (t.wait || '?'));
@@ -524,7 +583,10 @@
 
   function route() {
     if (testMode && location.hash === '#/test') {
-      if (!current || current.id !== 'yt-test') startTest();
+      if (!current || current.id !== 'yt-test') {
+        if (testLoads.length >= 4) waitForTapToTest();
+        else startTest();
+      }
       return;
     }
     var y = /^#\/yt\/([\w-]{11})$/.exec(location.hash);
@@ -636,6 +698,7 @@
     $('poster').hidden = false;
     $('title').textContent = item.title;
     $('errorcard').hidden = true;
+    $('errorfiles').hidden = true;
     $('prep').hidden = true;
     setPlayingClass(false);
     showControls();
@@ -763,6 +826,10 @@
   // the same tap, because Chrome hit-tests the click after the reveal.
   var revealing = false;
   function onPress(e) {
+    if (!$('errorcard').hidden && $('errorcard').contains(e.target)) { // its buttons work at the first tap
+      revealing = false;
+      return;
+    }
     if (e.type === 'pointerdown' || !revealing) revealing = $('controls').classList.contains('hide');
     if (e.type === 'touchstart' && revealing && e.cancelable) e.preventDefault(); // no click, no slider jump
     showControls();
@@ -859,6 +926,7 @@
   }, 60000);
 
   if (testMode) {
+    countTestLoad();
     location.replace('#/test');
     // A page can't go full screen (or always start sound) by itself: the
     // first tap or key does.

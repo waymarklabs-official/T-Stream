@@ -286,16 +286,32 @@ async function followPlayback(toy, label, backend, ended) {
   check('test page: stays on the player at the end', await toy5.isVisible('#player') && !(await toy5.isVisible('#home')));
   await toy5.screenshot({ path: path.join(root, 'shot-yt-testpage.png') });
 
-  console.log('the testing page on a file still being written (YouTube-like picture, sound from a finished file)');
-  const live = path.join(root, 'test', 'live.mp4');
-  const src = path.join(root, 'fake-media', 'video.mp4');
-  const writeSecs = SECONDS / 0.7; // slower than it plays: waits at the edge
-  const writer = spawn('python3', ['-c', [
+  // a copy or download into the test folder, over `secs` seconds
+  const slowCopy = (from, to, secs) => spawn('python3', ['-c', [
     'import sys, time',
     'data = open(sys.argv[1], "rb").read(); n = int(float(sys.argv[3]) * 10); step = max(1, len(data) // n)',
     'o = open(sys.argv[2], "wb")',
     'for i in range(0, len(data), step): o.write(data[i:i + step]); o.flush(); time.sleep(0.1)'].join('\n'),
-    src, live, String(writeSecs)]);
+    from, to, String(secs)]);
+
+  console.log('the testing page on an MP4 (sound inside) still being copied: waits, then plays live');
+  const copier = slowCopy(path.join(root, 'test', 'video.mp4'), path.join(root, 'test', 'copying.mp4'), 6);
+  await toy5.waitForTimeout(1000);
+  await toy5.goto(base + '?test=copying.mp4&speed=' + kbs);
+  const waitText = await toy5.waitForFunction(() => {
+    const t = document.getElementById('preptext').textContent;
+    return !document.getElementById('prep').hidden && /Waiting for copying\.mp4 to finish copying/.test(t) && t;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check('being copied: waits for it (' + waitText + ')', !!waitText, waitText);
+  await toy5.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 90000, polling: 100 });
+  check('being copied: starts once the copy is complete', copier.exitCode !== null);
+  await followPlayback(toy5, 'being copied', 'webcodecs',
+    () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended');
+
+  console.log('the testing page on a file still being written (YouTube-like picture, sound from a finished file)');
+  const live = path.join(root, 'test', 'live.mp4');
+  const writer = slowCopy(path.join(root, 'fake-media', 'video.mp4'), live, SECONDS / 0.7); // slower than it plays
   await toy5.waitForTimeout(1000);
   await toy5.goto(base + '?test=live.mp4&audio=beeps.webm');
   const livePrep = await toy5.waitForFunction(() => {

@@ -530,42 +530,54 @@ def test_page(toy, root):
     check("thumb=cover.png", j.get("thumb", "").endswith("/thumb.png"), j.get("thumb"))
 
     # 5. files still being written (TSTREAM_TEST_SETTLE=2: done 2 s after the last write)
+    def watch(w, body):
+        """Starts a test on a file `w` is still writing; returns every status seen and the manifest's
+        "growing" when it first became playable."""
+        time.sleep(0.5)
+        st, j, _ = start(body)
+        seen, at_ready = [], {}
+
+        def look():
+            x = toy.get("/yt/api/test")[1]
+            x["writer_done"] = w.poll() is not None
+            seen.append(x)
+            if x.get("state") == "ready" and not at_ready:
+                at_ready.update(x, growing=json.load(open(os.path.join(out, "manifest.json")))["growing"])
+            return x.get("finished") or x.get("state") == "failed"
+        wait_for(look, 90, every=0.2)
+        w.wait()
+        return seen, at_ready
+
+    # its own sound (the usual file): waited for, then converted live like a finished one
+    size = os.path.getsize(os.path.join(tdir, "video.mp4"))
     w = slow_copy(os.path.join(tdir, "video.mp4"), os.path.join(tdir, "copying.mp4"), 4)
-    time.sleep(0.5)
-    st, j, _ = start({"file": "copying.mp4"})
-    seen = []
-    wait_for(lambda: seen.append(toy.get("/yt/api/test")[1]) or seen[-1].get("finished")
-             or seen[-1].get("state") == "failed", 60, every=0.2)
-    j = seen[-1]
-    check("an MP4 still being copied: waits for it (its index comes last), then converts",
-          any(x.get("state") == "waiting" and x.get("size") for x in seen) and j.get("finished")
-          and not j.get("writing"), [(x.get("state"), x.get("size")) for x in seen[::10]])
+    seen, at_ready = watch(w, {"file": "copying.mp4", "speed": max(1, size // 1024 // 8)})
+    check("a file with its own sound still being copied: waits for it",
+          any(x.get("state") == "waiting" and x.get("size") and not x["writer_done"] for x in seen),
+          [(x.get("state"), x.get("size")) for x in seen[::10]])
+    check("then plays live: playable while still converting, after the copy ended",
+          at_ready.get("growing") and at_ready.get("writer_done") and not at_ready.get("writing")
+          and seen[-1].get("finished"), {k: at_ready.get(k) for k in ("growing", "writer_done", "state")})
     check_item(toy, root, "_test", "h264", ".m4a")
-    w.wait()
 
-    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live.mp4"), 8)
-    time.sleep(0.5)
-    st, j, _ = start({"file": "live.mp4", "sound": "beeps.webm", "audio": ["opus", "mp3"]})
-    wait_for(lambda: toy.get("/yt/api/test")[1].get("state") in ("ready", "failed"), 60, every=0.2)
-    j = toy.get("/yt/api/test")[1]
-    check("a picture still being written, sound from a finished file: plays while it is written",
-          j.get("state") == "ready" and j.get("writing") and w.poll() is None, (j, w.poll()))
-    j = finish()
-    check("then follows it to the end", j.get("finished") and "still being written" in j["source"][0], j)
-    check_item(toy, root, "_test", "h264", ".opus")
-    w.wait()
-
+    # no sound at all: the same (silence as long as all of it)
     w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live2.mp4"), 4)
-    time.sleep(0.5)
-    st, j, _ = start({"file": "live2.mp4", "kind": "mpeg1", "audio": ["mp3"]})
-    wait_for(lambda: toy.get("/yt/api/test")[1].get("state") in ("ready", "failed"), 60, every=0.2)
-    done_first = w.poll() is not None
-    j = finish()
+    seen, at_ready = watch(w, {"file": "live2.mp4", "kind": "mpeg1", "audio": ["mp3"]})
     m = json.load(open(os.path.join(out, "manifest.json")))
     a = os.path.join(out, m["audio"][0]["src"])
-    check("its own sound (here silence): plays once all of it is written, all of it",
-          done_first and j.get("finished") and m["tracks"][0]["frames"] == SECONDS * 30
-          and abs(prep.media_duration(a) - SECONDS) < 0.2, (done_first, j.get("state"), m["tracks"][0]["frames"]))
+    check("a picture alone still being written: waited for, then all of it with silence as long",
+          at_ready.get("writer_done") and seen[-1].get("finished") and m["tracks"][0]["frames"] == SECONDS * 30
+          and abs(prep.media_duration(a) - SECONDS) < 0.2, (at_ready.get("writer_done"), m["tracks"][0]["frames"]))
+
+    # sound from a finished file: the picture is followed as it is written
+    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live.mp4"), 8)
+    seen, at_ready = watch(w, {"file": "live.mp4", "sound": "beeps.webm", "audio": ["opus", "mp3"]})
+    check("a picture still being written, sound from a finished file: plays while it is written",
+          at_ready.get("writing") and at_ready.get("growing") and not at_ready.get("writer_done"),
+          {k: at_ready.get(k) for k in ("writing", "growing", "writer_done")})
+    check("then follows it to the end", seen[-1].get("finished") and "still being written" in seen[-1]["source"][0],
+          seen[-1])
+    check_item(toy, root, "_test", "h264", ".opus")
 
     # 6. a YouTube tap cancels a test; the test's status then says so
     st, j, _ = start({"file": "video.mp4", "speed": 50})

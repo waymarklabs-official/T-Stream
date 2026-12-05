@@ -411,7 +411,7 @@
       if (s.state !== 'ready') {
         var f = s.file || file, mb = s.size ? ' (' + (s.size / 1e6).toFixed(1) + ' MB so far)' : '';
         showPrep(s.pct || 0, s.state === 'waiting' ? 'Waiting for ' + f + ' to finish copying' + mb + '...'
-          : s.writing ? 'Following ' + f + ' while it is written' + mb + (s.sound ? '...' : ': it plays once complete')
+          : s.writing ? 'Following ' + f + ' while it is written' + mb + '...'
           : (s.state === 'downloading' ? 'Feeding ' : 'Converting ') + f + '...');
       } else if (!player) {
         $('prep').hidden = true;
@@ -445,11 +445,9 @@
       (conv / took).toFixed(2) + 'x realtime)');
     out.push('         playable after ' + (t.readyAfter == null ? '-' : t.readyAfter.toFixed(1) + ' s') +
       '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : t.writing ? 'as it is written' : 'all at once'));
-    if (t.writing) {
-      out.push('writing  ' + (t.size / 1e6).toFixed(1) + ' MB so far; ' + (t.sound
-        ? 'plays while it is written (sound from ' + t.sound + ')'
-        : 'plays once it is complete: its sound is in it (audio=<file> plays it sooner)'));
-    }
+    var mb = ((t.size || 0) / 1e6).toFixed(1) + ' MB so far';
+    if (t.state === 'waiting') out.push('waiting  ' + t.file + ' is still being written (' + mb + '): converts live once complete');
+    if (t.writing) out.push('writing  ' + mb + '; plays while it is written (sound from ' + t.sound + ')');
     return out;
   }
 

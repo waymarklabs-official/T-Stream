@@ -434,6 +434,7 @@ def run(port, root):
     check("signed out: Home feed asks for sign-in", st == 200 and st2 == 403, (st, st2))
 
     test_page(toy, root)
+    test_watcher(toy, root)
 
 
 def test_page(toy, root):
@@ -602,28 +603,32 @@ def test_page(toy, root):
             ("rec.ts", ["-c", "copy", "-f", "mpegts"], ["mp4", "mp3"], ".mp3", "audio/mpeg")):
         w = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-re", "-i", os.path.join(tdir, "video.mp4")] + args
                              + [os.path.join(tdir, name)])
-        got, listener = [], []
+        got, got2, listener, place = [], [], [], {}
 
-        def listen(stamp):
+        def listen(stamp, query, into):
             c = http.client.HTTPConnection("127.0.0.1", toy.port, timeout=60)
-            c.request("GET", "/yt/api/test/live/%s%s" % (stamp, ext),
+            c.request("GET", "/yt/api/test/live/%s%s%s" % (stamp, ext, query),
                       headers={"X-Forwarded-For": toy.ip, "Host": "192.168.1.20"})
             r = c.getresponse()
-            got.append((r.status, r.getheader("Content-Type"), r.getheader("Content-Length")))
+            into.append((r.status, r.getheader("Content-Type"), r.getheader("Content-Length")))
             while True:
                 b = r.read1(65536)
                 if not b:
                     break
-                got.append((b, w.poll() is not None))
+                into.append((b, w.poll() is not None))
 
         def each(x):
             if x.get("live") and not listener:
-                listener.append(threading.Thread(target=listen, args=(x["stamp"],)))
+                listener.append(threading.Thread(target=listen, args=(x["stamp"], "", got)))
                 listener[0].start()
+            if x.get("live") and not place and (x.get("recorded") or 0) > 9:  # a page opened late, or a skip
+                place.update(toy.get("/yt/api/test/live/%s%s?at=6" % (x["stamp"], ext))[1])
+                listener.append(threading.Thread(target=listen, args=(x["stamp"], "?cut=%d" % place["cut"], got2)))
+                listener[-1].start()
 
         seen, at_ready = watch(w, {"file": name, "audio": audio}, each)
-        if listener:
-            listener[0].join(30)
+        for t in listener:
+            t.join(30)
         check("%s, sound inside, being recorded: plays while it is written, its sound live" % name,
               at_ready.get("writing") and at_ready.get("growing") and at_ready.get("live")
               and not at_ready.get("writer_done"), {k: at_ready.get(k) for k in ("writing", "growing", "live", "writer_done")})
@@ -640,12 +645,93 @@ def test_page(toy, root):
               a["src"].endswith("/audio" + ext) and len(final) == len(data)
               and final[4096 if ext == ".mp3" else 0:] == data[4096 if ext == ".mp3" else 0:], (a, len(data)))
         check_item(toy, root, "_test", "h264", ext)
+        later = b"".join(g[0] for g in got2[1:])
+        lag = onsets_lag(os.path.join(out, a["src"]), later, place.get("from", 0), os.path.join(root, "later" + ext))
+        check("%s: the live sound from a later place (?at=6, then ?cut=): starts where the Pi says it does, "
+              "beeps in step with the whole file (%s ms)" % (name, lag), got2 and got2[0][0] == 200
+              and 5.7 < place.get("from", 0) <= 6 and lag is not None and abs(lag) < 1.5, (place, lag, got2[:1]))
+        segs = m["tracks"][0]["segments"]
+        check("%s: 2 s segments (less delay behind the recording)" % name,
+              all(1.9 < x["dur"] < 2.1 for x in segs[:-1]), [x["dur"] for x in segs])
+        check("%s: says how far the recording has got, and how loud its sound is" % name,
+              any((x.get("recorded") or 0) > 10 and not x["writer_done"] for x in seen)
+              and any((x.get("level") or {}).get("max", -99) > -20 for x in seen),
+              [(x.get("recorded"), x.get("level")) for x in seen[::15]])
+
+    # the same test asked for again (a reload, a second screen) joins it; restart=1 starts over
+    _, j1, _ = start({"file": "video.mp4"})
+    _, j2, _ = start({"file": "video.mp4"})
+    _, j3, _ = start({"file": "video.mp4", "restart": True})
+    _, j4, _ = start({"file": "video.mp4", "speed": 300})
+    check("the same test again joins it instead of starting over; restart=1 or other settings start over",
+          j1["stamp"] == j2["stamp"] and j3["stamp"] != j2["stamp"] and j4["stamp"] != j3["stamp"],
+          [j.get("stamp") for j in (j1, j2, j3, j4)])
+    finish()
+    _, j5, _ = start({"file": "video.mp4", "speed": 300})
+    check("... also once it has finished (it plays at once)", j5["stamp"] == j4["stamp"] and j5.get("finished"), j5)
 
     # 6. a YouTube tap cancels a test; the test's status then says so
     st, j, _ = start({"file": "video.mp4", "speed": 50})
     toy.req("POST", "/yt/api/play", {"id": "testcancel1", "kind": "h264", "audio": ["opus", "mp3"]})
     _, j, _ = toy.get("/yt/api/test")
     check("a YouTube video started meanwhile -> test status none", j.get("state") == "none", j)
+
+
+def onsets_lag(whole, part, start, tmp):
+    """How many ms the beeps in `part` (sound from `start` s on) are off from
+    the same beeps in the file `whole` (None: no beeps to compare)."""
+    with open(tmp, "wb") as f:
+        f.write(part)
+    a, b = check_prep.beep_onsets(whole), [t + start for t in check_prep.beep_onsets(tmp)]
+    diffs = [min((y - x for x in a), key=abs) for y in b[1:]]  # (the first beep may be cut)
+    return round(max(diffs, key=abs) * 1000, 2) if diffs else None
+
+
+def test_watcher(toy, root):
+    """config.json testFolder on: a video arriving in the test folder starts
+    at once, older videos there go, and a page joins what is running."""
+    print("test folder watcher")
+    tdir = os.path.join(root, "test")
+    shutil.copy(os.path.join(tdir, "video.mp4"), os.path.join(root, "rec-src.mp4"))
+    shutil.copy(os.path.join(tdir, "beeps.webm"), os.path.join(root, "beeps.bin"))
+    set_test_folder(root, True)
+    vids = lambda: sorted(n for n in os.listdir(tdir) if os.path.splitext(n)[1] in (".mp4", ".mkv", ".webm", ".ts"))
+    time.sleep(3)
+    left = vids()
+    check("only the newest video stays (and beeps.webm, a sound; pictures)", len(left) == 2 and "beeps.webm" in left
+          and os.path.exists(os.path.join(tdir, "cover.png")), left)
+    _, before, _ = toy.get("/yt/api/test")
+    recs = []
+
+    def record(name):
+        recs.append(subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-re", "-i", os.path.join(root, "rec-src.mp4"),
+                                      "-c:v", "copy", "-c:a", "pcm_s16le", "-f", "matroska", os.path.join(tdir, name)]))
+
+    record("one.mkv")
+    t0 = time.time()
+    ok = wait_for(lambda: toy.get("/yt/api/test")[1].get("file") == "one.mkv", 15, every=0.2)
+    j = toy.get("/yt/api/test")[1]
+    check("a recording arriving starts converting by itself, at once (%.1f s), with the toy's formats"
+          % (time.time() - t0),
+          ok and j.get("auto") and j.get("stamp") != before.get("stamp"), j)
+    wait_for(lambda: vids() == ["beeps.webm", "one.mkv"], 10)
+    check("the older video is gone", vids() == ["beeps.webm", "one.mkv"], vids())
+    _, j2, _ = toy.req("POST", "/yt/api/test", {"kind": "h264", "audio": ["mp4", "mp3"]})
+    check("the toy page (plain ?test) joins it", j2.get("stamp") == j.get("stamp"), (j.get("stamp"), j2.get("stamp")))
+    shutil.copy(os.path.join(root, "beeps.bin"), os.path.join(tdir, "music.webm"))
+    time.sleep(4)
+    j3 = toy.get("/yt/api/test")[1]
+    check("a sound arriving doesn't stop it or remove the video", j3.get("stamp") == j.get("stamp")
+          and j3.get("state") != "failed" and vids() == ["beeps.webm", "music.webm", "one.mkv"], (j3, vids()))
+    record("two.mkv")
+    ok = wait_for(lambda: toy.get("/yt/api/test")[1].get("file") == "two.mkv", 15, every=0.2)
+    wait_for(lambda: "one.mkv" not in vids(), 10)
+    check("the next recording replaces it, and the first one is removed (never converted again)",
+          ok and vids() == ["beeps.webm", "music.webm", "two.mkv"], vids())
+    for r in recs:
+        r.kill()
+        r.wait()
+    set_test_folder(root, False)
 
 
 def unit(root):
@@ -707,9 +793,20 @@ def unit(root):
     check("index saved", sorted(json.load(open(os.path.join(app.state, "yt-cache.json")))) == ["mpeg1/aaaaaaaaaa3"])
 
 
+def set_test_folder(root, on):
+    """config.json "testFolder": start a video that arrives at once, keep only the newest."""
+    path = os.path.join(root, "config.json")
+    cfg = json.load(open(path))
+    cfg["testFolder"] = {"autoStart": on, "keepNewest": on}
+    with open(path + ".tmp", "w") as f:
+        json.dump(cfg, f)
+    os.replace(path + ".tmp", path)
+
+
 def setup(root):
     """Scratch root with the fake YouTube (also used by tools/e2e-add.sh --yt)."""
     test_add.setup(root)
+    set_test_folder(root, False)  # files stay where the tests put them (test_watcher turns it on)
     with open(os.path.join(root, "yt-dlp", "bin", "yt-dlp"), "w") as f:
         f.write(FAKE_YTDLP)
     make_media(os.path.join(root, "fake-media"))

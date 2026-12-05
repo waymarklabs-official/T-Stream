@@ -337,7 +337,18 @@
    * A manifest marked "growing" is still being converted (YouTube): the
    * player re-reads it every 1.5 s, and if playback catches up with the
    * conversion it pauses the sound ('buffering') until 3 s more are there.
+   *
+   * A "live" sound (testing page: a recording still being written) is an
+   * endless stream from the Pi. It can't seek: the player asks the Pi
+   * where a stream for time t starts (?at=t: a place every 0.2 s) and
+   * plays that stream (?cut=...), whose time 0 is that place (audioBase).
+   * load(url, Infinity) starts LIVE_MARGIN seconds before the end of what
+   * is converted, and a player that has fallen far behind the recording
+   * (it waited for the conversion) skips forward again.
    */
+  var LIVE_MARGIN = 3;  // seconds behind the converted end that a live recording plays at
+  var LIVE_SLACK = 6;   // ... and how much further behind it may fall before skipping forward
+
   function CanvasPlayer(opts) {
     var cfg = opts.config || {};
     this.opts = opts;
@@ -358,6 +369,9 @@
     this.edgeWaits = 0;       // how often: each wait asks for more before going on
     this.live = false;        // the sound is a live stream (testing page: a file still being written)
     this.finalAudio = null;   // ...and the finished sound file, once there is one
+    this.audioBase = 0;       // the video time where the live stream being played starts
+    this.followLive = false;  // keeping up with a live recording (not skipped back by hand)
+    this.lastTChange = 0;
     this.lastPoll = 0;
     this.minTs = 0;
     this.epoch = 0;
@@ -376,7 +390,8 @@
     this.badSegments = 0;
     this.progressUs = 0;
     this.st = { drawn: 0, dropped: 0, preroll: 0, resyncs: 0, autoResyncs: 0, errors: 0, stalls: 0, maxLateMs: 0,
-                fps: 0, fpsCount: 0, fpsStart: nowMs(), lastError: '', switchedFrom: '' };
+                fps: 0, fpsCount: 0, fpsStart: nowMs(), lastError: '', switchedFrom: '', clockStepMs: 0,
+                liveSkips: 0 };
     this._listeners = [];
     this._tick = this._tick.bind(this);
     this.rafId = raf(this._tick);
@@ -471,7 +486,12 @@
     }).then(function (backend) {
       if (self.destroyed) { backend.destroy(); throw new Error('closed'); }
       self._useBackend(backend);
-      self._attachAudio();
+      if (startAt === Infinity) startAt = self.liveStart();
+      self.followLive = self.live;
+      return self.live && startAt > 0 ? self._livePlace(startAt) : null;
+    }).then(function (place) {
+      alive();
+      self._attachAudio(place);
       return self._waitAudioMetadata();
     }).then(function () {
       alive();
@@ -537,7 +557,7 @@
     });
     this._switchP.then(function () {
       // during a seek decode at its target, otherwise just ahead of the sound
-      var t = self.seeking ? self.audio.currentTime : self.clockUs() / 1e6 + 0.3;
+      var t = self.seeking ? self.audio.currentTime + self.audioBase : self.clockUs() / 1e6 + 0.3;
       return self._videoSeek(Math.min(t, self.duration), 'exact');
     }).catch(function (e) {
       self.switching = false;
@@ -557,7 +577,7 @@
     }
   };
 
-  P._attachAudio = function () {
+  P._attachAudio = function (place) {
     var self = this, a = this.audio;
     this._on(a, 'playing', function () { if (!self.seeking) self._setState('playing'); });
     this._on(a, 'pause', function () {
@@ -573,8 +593,30 @@
       self._fail(new Error('Audio failed to load (code ' + (e && e.code) + ')'));
     });
     a.preload = 'auto';
-    a.src = this.base + this.audioInfo.src + this.v;
+    a.src = this._audioSrc(place);
     a.load();
+  };
+
+  // The sound's address: the file, or a live stream from a place (see _livePlace).
+  P._audioSrc = function (place) {
+    var src = this.base + this.audioInfo.src;
+    this.audioBase = place ? place.from : 0;
+    return place ? src + '?cut=' + place.cut + (this.v ? '&' + this.v.slice(1) : '') : src + this.v;
+  };
+
+  // Where a stream of the live sound for video time t starts (the Pi
+  // knows): {cut, from}, or null for its start.
+  P._livePlace = function (t) {
+    t = Math.max(0, Math.min(t, this.availableEnd() - 1));
+    if (t < 0.5) return Promise.resolve(null);
+    return getJSON(this.base + this.audioInfo.src + '?at=' + t.toFixed(3) + '&t=' + Date.now());
+  };
+
+  // Where a page opened while a recording is still being written starts:
+  // just behind the end of what is converted, not at its start.
+  P.liveStart = function () {
+    var t = this.availableEnd() - LIVE_MARGIN;
+    return t > 2 ? t : 0;
   };
 
   P._waitAudioMetadata = function () {
@@ -602,15 +644,19 @@
   // Current presentation time in microseconds. audio.currentTime can move in
   // coarse steps on some devices, so it is extrapolated between updates.
   P.clockUs = function () {
-    var a = this.audio, t = a.currentTime;
+    var a = this.audio, t = a.currentTime + this.audioBase;
     if (a.paused || a.seeking || this.seeking || this.state === 'buffering') {
       this.lastAudioT = NaN;
       this.clockMoving = false;
       this.lastClock = t;
+      this.lastTChange = 0;
       return (t * 1e6) - this.avOffsetUs;
     }
     var n = nowMs();
     if (t !== this.lastAudioT) {
+      // how often the sound's clock moves (the debug box: coarse steps make the picture jerky)
+      if (this.lastTChange) this.st.clockStepMs = this.st.clockStepMs * 0.95 + (n - this.lastTChange) * 0.05;
+      this.lastTChange = n;
       // After play() the audio clock stands still while the sound output
       // starts up; only extrapolate once it has actually moved.
       if (this.lastAudioT === this.lastAudioT) this.clockMoving = true; // (NaN !== NaN)
@@ -746,7 +792,11 @@
   // again once 3 s more are there (or the conversion has finished). A
   // conversion slower than the video would stop it every few seconds, so
   // each wait asks for twice as much as the last (up to 30 s): fewer stops.
-  P.edgeNeed = function () { return Math.min(30, 3 * Math.pow(2, Math.max(0, this.edgeWaits - 1))); };
+  // Not for a live recording: every second waited would stay as delay
+  // behind it, and it can't get ahead of the recording anyway.
+  P.edgeNeed = function () {
+    return this.live ? LIVE_MARGIN : Math.min(30, 3 * Math.pow(2, Math.max(0, this.edgeWaits - 1)));
+  };
 
   P._edge = function (c) {
     var ahead = this.availableEnd() - c / 1e6;
@@ -758,8 +808,13 @@
     } else if (this.growing && !this.audio.paused && !this.seeking && ahead < 0.4) {
       this.edgeWait = true;
       this.edgeWaits++;
+      this.followLive = this.live; // at the end of what there is: following the recording again
       this.audio.pause();
       this._setState('buffering');
+    } else if (this.live && this.followLive && this.growing && !this.audio.paused && !this.seeking &&
+               ahead > LIVE_MARGIN + LIVE_SLACK) {
+      this.st.liveSkips++; // fell behind the recording (the conversion was slow for a while): catch up
+      this._liveSeek(this.availableEnd() - LIVE_MARGIN, true).catch(noop);
     }
   };
 
@@ -932,7 +987,7 @@
     var max = Math.max(0, this.duration - 0.2);
     if (this.growing) max = Math.min(max, Math.max(0, this.availableEnd() - 1)); // not past the conversion
     t = Math.max(0, Math.min(t, max));
-    if (this.live) t = a.currentTime; // a live stream can't move: the picture goes to the sound
+    if (this.live) t = a.currentTime + this.audioBase; // a live stream can't move: the picture goes to the sound
     this.edgeWait = false;
     this._resumeAfterSeek = resume;
     this.seeking = true;
@@ -1076,15 +1131,36 @@
     var resume = this.seeking ? this._resumeAfterSeek
       : !this.audio.paused || this.state === 'playing' || this.edgeWait;
     if (this.live) {
-      if (!this.finalAudio) return Promise.resolve(); // see canSeek()
-      return this._leaveLive(t, resume).catch(noop);
+      this.followLive = t >= this.availableEnd() - LIVE_MARGIN - LIVE_SLACK;
+      return (this.finalAudio ? this._leaveLive(t, resume) : this._liveSeek(t, resume)).catch(noop);
     }
     return this._seekInternal(t, resume).catch(noop);
   };
 
-  // False while the sound is a live stream (a file still being written):
-  // it plays from the start to wherever the file has got to, no skipping.
-  P.canSeek = function () { return !this.live || !!this.finalAudio; };
+  // A live sound can't move: a seek plays a new stream of it from the place
+  // just before t (see _livePlace), and the picture goes there.
+  P._liveSeek = function (t, resume) {
+    var self = this, a = this.audio, token = ++this.seekToken;
+    this.edgeWait = false;
+    this._resumeAfterSeek = resume; // play/pause meanwhile change it
+    this.seeking = true; // the old stream's pause/emptied are not the user's
+    this._setState('seeking');
+    if (!a.paused) a.pause();
+    return this._livePlace(t).then(function (place) {
+      if (token !== self.seekToken || self.destroyed) return;
+      a.src = self._audioSrc(place);
+      a.load();
+      return self._waitAudioMetadata().then(function () {
+        if (token !== self.seekToken || self.destroyed) return;
+        return self._seekInternal(self.audioBase, self._resumeAfterSeek);
+      });
+    }).catch(function (err) {
+      if (token !== self.seekToken || self.destroyed) return;
+      self.seeking = false;
+      self._fail(err);
+      throw err;
+    });
+  };
 
   // Once the whole sound of a live test is converted, a seek (or playing
   // again after the end) carries on with the finished file, which can seek.
@@ -1097,7 +1173,7 @@
     this.live = false;
     this.audioInfo = this.finalAudio;
     this.finalAudio = null;
-    a.src = this.base + this.audioInfo.src + this.v;
+    a.src = this._audioSrc(null);
     a.load();
     return this._waitAudioMetadata().then(function () {
       if (token !== self.seekToken || self.destroyed) return;
@@ -1131,7 +1207,12 @@
       audio: this.audioInfo ? this.audioInfo.mime : '-',
       state: this.state,
       clock: c / 1e6,
-      audioTime: this.audio.currentTime,
+      audioTime: this.audio.currentTime + this.audioBase,
+      audioBase: this.audioBase,
+      audioEl: audioState(this.audio, this.audioBase),
+      clockStepMs: this.st.clockStepMs,
+      followLive: this.followLive,
+      liveSkips: this.st.liveSkips,
       driftMs: this.lastDrawnTs >= 0 ? (c - this.lastDrawnTs) / 1000 : 0,
       behindMs: this.lastDrawnEnd >= 0 ? Math.max(0, (c - this.lastDrawnEnd) / 1000) : 0,
       lastLateMs: this.lastLateMs || 0,
@@ -1179,7 +1260,16 @@
     if (this.backend && this.backend.canvas.parentNode) this.backend.canvas.parentNode.removeChild(this.backend.canvas);
   };
 
-  Object.defineProperty(P, 'currentTime', { get: function () { return this.audio ? this.audio.currentTime : 0; } });
+  Object.defineProperty(P, 'currentTime', {
+    get: function () { return this.audio ? this.audio.currentTime + this.audioBase : 0; }
+  });
+
+  // What the <audio> element is doing (the debug box: why there is no sound).
+  function audioState(a, base) {
+    var b = a.buffered, end = b && b.length ? b.end(b.length - 1) + base : 0;
+    return { paused: a.paused, ready: a.readyState, net: a.networkState, muted: a.muted, volume: a.volume,
+             bufferedTo: end, error: a.error ? a.error.code : 0 };
+  }
   Object.defineProperty(P, 'paused', { get: function () { return !this.audio || this.audio.paused; } });
 
   global.TStream = {

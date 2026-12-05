@@ -1559,7 +1559,12 @@ def _youtube_route(self, method, api, u):
         b = yt.test_live(m.group(1))
         if b is None:
             raise Http(404, "Another test has started since.")
-        return self.stream(b.live_chunks(), b.live_mime)
+        try:
+            if "at" in q:  # where a stream for this video time starts: ?cut=<that>
+                return self.send(200, b.live_at(float(q["at"][0])))
+            return self.stream(b.live_chunks(int((q.get("cut") or ["0"])[0])), b.live_mime)
+        except (ValueError, IndexError):
+            raise Http(400, "at= is seconds, cut= what at= said")
     if api == "test" and method == "POST":  # the testing page: a file from ROOT/test/
         if self.headers.get("X-TStream") != "1":
             raise Http(403, "missing header")
@@ -1577,7 +1582,8 @@ def _youtube_route(self, method, api, u):
         audio = d.get("audio") if isinstance(d.get("audio"), list) else []
         return self.send(200, yt.test(str(d.get("file") or ""), str(d.get("sound") or ""), str(d.get("kind", "")),
                                       [str(a) for a in audio], d.get("speed"), str(d.get("title") or ""),
-                                      video_id("yt"), thumb_file, None if thumb_file else video_id("thumb")))
+                                      video_id("yt"), thumb_file, None if thumb_file else video_id("thumb"),
+                                      restart=bool(d.get("restart"))))
     raise Http(404, "not found")
 
 
@@ -1596,7 +1602,7 @@ def main(argv=None):
         prep_dir = os.path.join(os.path.dirname(HERE), "prep")
     app = App(args.root, prep_dir, HERE)
     Handler.app = app
-    for target in (app.prep_loop, app.download_loop, app.playlist_loop, app.update_loop):
+    for target in (app.prep_loop, app.download_loop, app.playlist_loop, app.update_loop, app.yt.watch_tests):
         threading.Thread(target=target, daemon=True).start()
     server = ThreadingHTTPServer((args.bind, args.port), Handler)
     server.daemon_threads = True

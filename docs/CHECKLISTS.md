@@ -108,6 +108,13 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
 - [ ] Testing page while an ordinary MP4 is still being copied in: "Waiting for ... to be complete ... index at
       the end", then it plays live
 - [ ] Testing page on a recording still being written (`ffmpeg -re -i clip.mp4 -c:v copy -c:a pcm_s16le -f matroska
-      test/live.mkv`, `?test=live.mkv`): plays with its sound while it is written (debug: `audio ... (live
-      stream)`), lips in sync, ⏩ says "No skipping"; after the end, play and skipping work
+      test/live.mkv`, `?test`): plays with its sound while it is written (debug: `audio ... (live
+      stream)`), lips in sync; −10 s works while it records; after the end, play and skipping work
+- [ ] Test folder watched: open `?test` on the toy with no video in `test/`: "Waiting for a video". Start a
+      recording into `test/`: the toy plays it by itself, debug `live ... s behind the recording` about 5 s
+      (note the number, and the `converting at ...x` and `level` lines), sound audible. Start a second
+      recording: the toy moves on to it and the first file is gone from `test/`
+- [ ] Reload the toy page during a recording: it doesn't start over, and plays near the end of the recording
+- [ ] No sound on the toy? Send a photo of the debug box: the `level` line (is the recording silent?) and the
+      `sound` line (paused, volume, MUTED, ERROR, clock steps)
 

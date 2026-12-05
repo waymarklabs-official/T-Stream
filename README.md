@@ -126,12 +126,26 @@ to the Pi's test folder, then open the toy page with `?test` added.
 scp clip.mp4 <user>@<pi-name>.local:/srv/canvas-player/test/video.mp4
 ```
 
+The Pi watches that folder: a video that arrives there starts converting at
+once, exactly as a tapped YouTube video, before any page asks for it (with the
+formats the toy asked for last). Only the newest video stays: as soon as a new
+one is there (and is surely a video), **older videos in the folder are
+deleted**, so an older file is never converted again. Files with sound only
+(for `audio=`) and pictures stay. To turn either off, add to
+`/srv/canvas-player/config.json`:
+
+```
+"testFolder": { "autoStart": false, "keepNewest": false }
+```
+
 `http://<pi-address>/?test` (or the toy's secret link with `?test` after the last
-`/`) starts converting the newest video in that folder (the one copied or
-recorded last; a file with sound only doesn't count) as soon as the page loads,
-exactly as a tapped YouTube video, and plays it once the first 8 seconds are
-ready. The first tap goes full screen (browsers only allow that after a tap).
-Reload to run it again from the start. If the page is loaded 4 times within 30
+`/`) plays the newest video in that folder (the one copied or recorded last; a
+file with sound only doesn't count) once the first 8 seconds are ready. If the
+Pi is already converting it, the page joins that (a reload too) instead of
+starting over; add `restart=1` to start over. With no video there yet, the page
+waits and starts by itself when one arrives, and when a newer one arrives while
+it plays, it moves on to that one. The first tap goes full screen (browsers only
+allow that after a tap). If the page is loaded 4 times within 30
 seconds (the browser reloading it by itself), it waits for a tap instead of
 starting the test again each time, and says so. The debug box shows the file's streams,
 how fast it converted, when it became playable, and the usual sync numbers.
@@ -146,6 +160,7 @@ Add these after `?test`, joined with `&`:
 | `thumb=<file or link>` | the picture: `cover.jpg`/`.png`/`.webp` in the test folder, or a YouTube video. Without it: `<name>.jpg` or `thumb.jpg` there, else a frame of the video |
 | `audio=<file>` | the sound from another file there (mix any picture with any sound) |
 | `speed=<KB/s>` | feed the picture in at this speed, like a download (`speed=300`); slower than the video's bitrate makes playback catch up and wait |
+| `restart=1` | convert it again from the start, even if the Pi already has it |
 | `backend=mpeg1` | test the MPEG-1 decoder instead of H.264 |
 | `debug=0` | hide the debug box |
 
@@ -154,12 +169,22 @@ sound out by itself.
 
 **A file that is still being written** (a recording, a download, a copy: it
 changed in the last 10 seconds) plays while it is written, sound and all: the
-picture converts as the file grows, and its sound is encoded as it comes and
-streamed to the toy like a radio station. It plays from the start (so at
-least 8 seconds behind what has been written) and can't skip until the file is
-complete ("No skipping while it is still being written"). The file is done once it has
-not changed for 10 seconds; from then on skipping works. The debug box says
-`audio ... (live stream)` while this is going on.
+picture converts as the file grows (in 2-second pieces), and its sound is
+encoded as it comes and streamed to the toy like a radio station. The toy plays
+about 5 seconds behind the recording: a page opened (or reloaded) once the
+recording has been going a while starts near where it has got to, not at its
+start, and if the toy falls further behind (the Pi converting too slowly for a
+while) it skips forward to catch up. Skipping (−10 s, the bar) works while it
+records. The file is done once it has not changed for 10 seconds. The debug box
+says `audio ... (live stream)` while this is going on, and shows:
+
+- `live`: how much has been recorded, converted and played, and how far
+  behind the recording the toy is; `converting at ...x`: below 1 the Pi
+  can't keep up (it says TOO SLOW): record smaller or at a lower frame rate
+- `level`: how loud the recording's sound is (SILENT: there is no sound in
+  the recording itself, so none on the toy either)
+- `sound`: what the toy's audio player is doing (playing or paused,
+  volume, MUTED, an ERROR, how far it has loaded)
 
 This needs a file that can be read before it is complete: MKV, WebM, TS
 (`.ts`, `.m2ts`), fragmented MP4, or an MP4 with its index at the front
@@ -173,11 +198,12 @@ feed it like a download). To record for live testing, for example:
 ffmpeg -re -i clip.mp4 -c:v copy -c:a pcm_s16le -f matroska /srv/canvas-player/test/live.mkv
 ```
 
-then open `?test=live.mkv` (in OBS: record as MKV or "Hybrid MP4"). A picture
+then open `?test` (in OBS: record as MKV or "Hybrid MP4"). A picture
 without any sound is also waited for (its silence needs its length), unless its
 sound comes from another, finished file (`audio=`).
 
-Only one conversion runs at a time, so a test stops a YouTube video that is
+Only one conversion runs at a time, so a test (also one the Pi starts because
+a video arrived in the folder) stops a YouTube video that is
 converting (and the other way round). The test folder is made by
 `tstream update`; the last test's output is replaced by the next one.
 

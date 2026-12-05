@@ -224,11 +224,15 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   hourly update takes it alone, so yt-dlp is never replaced mid-run.
 - **Testing page:** the toy page with `?test` (see the README) is
   `TestBuild`, a `Build` that skips yt-dlp: `POST /yt/api/test {file, sound,
-  kind, audio, speed, title, yt, thumb}` (`X-TStream` header) takes a file
-  from `ROOT/test/` (a bare name, nothing hidden; without one, the newest
-  file with a video extension that has a picture or can't be read yet; a
-  missing one is a 404 whose `files` lists the videos there, newest first,
-  for the page to offer as buttons) and runs the same
+  kind, audio, speed, title, yt, thumb, restart}` (`X-TStream` header) takes a file
+  from `ROOT/test/` (a bare name, nothing hidden; without one, the one the
+  watcher below saw arrive last, else the newest file with a video
+  extension that has a picture or can't be read yet; none is a 404 with
+  `novideo`, and the page asks again every 2 s; a missing name is a 404
+  whose `files` lists the videos there, newest first, for the page to offer
+  as buttons). The same file (same inode), kind and settings, with formats
+  the page can play, joins the running or finished build instead of
+  starting over (`joinable`), unless `restart`. Otherwise it runs the same
   `_convert` (ffmpeg, `cvs.packetize`, growing manifest, `ready` at 2
   segments) and `_sound_file` into `site/media/yt/_test/<stamp>/`. With
   `speed` a copier process writes the file at that many KB/s and the feeder
@@ -261,15 +265,55 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   then each new piece, with no length (HTTP/1.0: the end is the connection
   closing), until the encoder is done, like an internet radio station. Such
   a stream doesn't take one of the 24 request slots (at most 4 at once,
-  closed after an hour without reading). In the player, a live sound can't
-  seek (`canSeek()` is false; the page says "No skipping"), so its own seeks
-  (load, a decoder restart) move only the picture to the sound. Once the
+  closed after an hour without reading). Once the
   encoder is done, the manifest names the finished file instead; the
   player's next seek, or playing again after the end, reattaches the
   `<audio>` to it (`_leaveLive`) and seeks as usual. A file without any
   sound and without `sound` is waited for (state `waiting`, `wait` says
   why), then converted like a finished file: its silence needs its length.
   An MP4 whose index comes last is waited for the same way.
+  **Any place in the live sound:** `LiveSound` indexes the growing file as it
+  is written: every Ogg page that starts a packet (0.2 s, `-page_duration`)
+  and every 8th MP3 frame is a place a stream can start. `?at=<t>` answers
+  `{cut, from}`, the last place at or before video time t, and `?cut=<n>`
+  streams from it. An Ogg stream from a place starts with the header pages
+  (the OpusHead's pre-skip set to 0) and then the pages from there with
+  granule positions and page numbers moved back so it starts at 0 (CRC
+  redone; `from` = (granule before it − pre-skip) / 48000). An MP3 stream
+  from a place is just the frames from there, without the ID3 tag and Info
+  frame; it starts at (frame × 1152 − encoder delay − 529) / 44100 (the
+  Info frame's delay is 0 until the file is finished: 576 then). Decoded,
+  both are in step with the whole file to the sample (`test_yt.py` checks
+  the beeps). The player plays such a stream with `audioBase` = `from`
+  (video time = `audio.currentTime + audioBase`), so a live sound can seek
+  (`_liveSeek`: a new stream from the place, then the picture goes to it).
+  `load(url, Infinity)` (the page, for a file still being written) starts
+  3 s (`LIVE_MARGIN`) before the end of what is converted, 0 if that is
+  under 2 s. At the conversion edge a live player waits for 3 s, never
+  more (each second waited would stay as delay behind the recording), and
+  one that is more than 9 s behind the converted end while following it
+  (not after a skip back) skips forward to 3 s behind it. A file still
+  being written is cut into 2 s segments (`LIVE_SEGMENT_SECONDS`), playable
+  after 4 s. `GET /yt/api/test` adds `recorded` (seconds of sound encoded:
+  how far the recording has got) and `level` (`volumedetect` on the last
+  3 s of the live sound every 4 s); the debug box shows how far behind the
+  recording the toy plays, how fast it converts compared with the
+  recording, how loud its sound is, and what the `<audio>` element is
+  doing (paused, readyState, networkState, volume, muted, how far it has
+  loaded, how often its clock moves).
+  **The test folder's watcher** (`YouTube.watch_tests`, a thread of the add
+  service) lists `ROOT/test/` every second and remembers when each video
+  file arrived (same name and inode, not shorter: the same file). The one
+  that arrived last and isn't a sound (ffprobe finds no picture once it is
+  complete) is the newest. Once ffprobe finds its picture, every older video
+  file there is deleted (sounds, which `audio=` may use, stay), and if it
+  arrived while the service runs it starts converting at once with the
+  formats the toy asked for last (`state/test-toy.json`), unless a page
+  started it first. config.json `"testFolder": {"autoStart": false,
+  "keepNewest": false}` turns these off (`prep_key` ignores it). A page with
+  plain `?test` waits for a video, joins what runs, and follows the next
+  test the watcher starts (a new stamp) instead of calling it another
+  screen's.
   The page counts its own loads in `localStorage` (`testLoads`): at 4
   within 30 s (a browser that reloads it by itself) it shows the count and
   waits for a tap instead of starting yet another test.
@@ -344,14 +388,20 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # copied (MP4 index last: waited for, then live), written with another sound
                         # (followed), recordings (MKV/Opus, TS/MP3) followed with their sound streamed
                         # live: the stream grows, then is the finished file; every frame + beep;
-                        # no name: the newest video; a missing one lists the videos
+                        # the live sound from a later place in step with the whole file (Opus, MP3),
+                        # 2 s segments, recorded/level; no name: the newest video; a missing one
+                        # lists the videos; the same test again joins it, restart starts over;
+                        # the watcher: only the newest video stays, a recording arriving starts at
+                        # once and the page joins it, a sound arriving changes nothing
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
                         # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
                         # the testing page (?test) the same way, full screen on the first tap, an MP4
                         # still being copied, a picture still being written, recordings with their
-                        # own sound streamed live (MKV/Opus, TS/MP3): in sync, no skipping until
-                        # complete, then seeks with the finished sound; a missing file's list (one
-                        # tap plays one), a page loaded again and again waits for a tap
+                        # own sound streamed live (MKV/Opus, TS/MP3): in sync, -10 s while it is
+                        # recorded, a reload joins it near its end (MP3), then seeks with the
+                        # finished sound; a missing file's list (one tap plays one), a page loaded
+                        # again and again waits for a tap; the watched folder: plain ?test waits, a
+                        # recording plays by itself a few seconds behind, the next replaces it
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

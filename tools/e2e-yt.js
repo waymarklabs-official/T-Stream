@@ -40,7 +40,7 @@ function installWatch() {
   window.__states = [];
   window.__avail = [];
   const iv = setInterval(() => {
-    const p = window.TStreamApp.player;
+    const p = window.TStreamApp && window.TStreamApp.player; // (the page's script may not have run yet)
     if (!p || p.__watched) {
       if (p) {
         window.__states.push({ s: p.state, edge: p.edgeWait, growing: p.growing, t: p.currentTime, end: p.availableEnd() });
@@ -77,7 +77,8 @@ function installWatch() {
         const expect = Math.round(h.ts * p.track.fps / 1e6) % (1 << layout.bits);
         if (n !== expect) window.__wrong++;
         const now = performance.now(), paused = p.audio.paused;
-        window.__rec.push({ ts: h.ts, n, expect, audio: p.audio.currentTime * 1e6, paused, sinceResume: now - resumedAt });
+        window.__rec.push({ ts: h.ts, n, expect, audio: (p.audio.currentTime + p.audioBase) * 1e6, paused,
+          sinceResume: now - resumedAt });
       };
       orig(h);
     };
@@ -99,7 +100,8 @@ async function playToEnd(toy, title, label, backend) {
 // every frame right, in sync, waits at the conversion edge.
 // live: the testing page on a recording still being written (its sound a
 // live stream; the length grows with it, so nothing to show as not converted)
-async function followPlayback(toy, label, backend, ended, live) {
+// from: where it started (a page opened late on a recording starts near its end)
+async function followPlayback(toy, label, backend, ended, live, from) {
   const t0 = Date.now();
   await toy.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
     { timeout: 60000, polling: 100 });
@@ -128,7 +130,7 @@ async function followPlayback(toy, label, backend, ended, live) {
   const edges = r.states.filter((s) => s.edge).length;
   const lastTs = r.rec.length ? r.rec[r.rec.length - 1].ts / 1e6 : 0;
   check(label + ': every frame drawn is the right one (' + r.rec.length + ' frames, last at ' + lastTs.toFixed(1) + ' s)',
-    r.wrong === 0 && r.rec.length > SECONDS * 30 * 0.8 && lastTs > SECONDS - 0.5, r.wrong + ' wrong');
+    r.wrong === 0 && r.rec.length > (SECONDS - (from || 0)) * 30 * 0.8 && lastTs > SECONDS - 0.5, r.wrong + ' wrong');
   const syncOk = sync.min > -15 && sync.max < 80 && sync0.min > -60 && sync0.max < 80;
   check(label + ': picture in sync with the sound ' + JSON.stringify(sync), sync.min > -15 && sync.max < 80);
   check(label + ': and in the first 0.3 s after each resume ' + JSON.stringify(sync0),
@@ -271,6 +273,9 @@ async function followPlayback(toy, label, backend, ended, live) {
   fs.utimesSync(path.join(root, 'test', 'video.mp4'), ago, ago);
   const toy5 = await toyCtx.newPage();
   toy5.on('pageerror', (e) => errors.push('toy5: ' + e));
+  // a kid browser loads the page again for any change of its address (even #...): the page must make none
+  const navs = [];
+  toy5.on('framenavigated', (f) => { if (f === toy5.mainFrame()) navs.push(f.url()); });
   await toy5.goto(base + '?test&title=Test%20clip&thumb=cover.png&speed=' + kbs);
   const prepText = await toy5.waitForFunction(() => {
     const p = document.getElementById('prep'), t = document.getElementById('preptext').textContent;
@@ -284,6 +289,8 @@ async function followPlayback(toy, label, backend, ended, live) {
   }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
   check('test page: its picture (thumb=cover.png)', !!poster, poster);
   check('test page: debug box open', await toy5.isVisible('#debug'));
+  check('test page: never changes its own address (a kid browser would load it again and again)',
+    navs.length === 1, navs.join(' '));
   await toy5.mouse.click(500, 300);
   check('test page: the first tap goes full screen', await toy5.waitForFunction(() => !!document.fullscreenElement,
     null, { timeout: 5000 }).then(() => true, () => false));
@@ -395,21 +402,46 @@ async function followPlayback(toy, label, backend, ended, live) {
       { timeout: 60000, polling: 100 });
     const a = await page.evaluate(() => {
       const p = window.TStreamApp.player;
-      return { src: p.audio.currentSrc, mime: p.audioInfo.mime, canSeek: p.canSeek(), t: p.currentTime };
+      return { src: p.audio.currentSrc, mime: p.audioInfo.mime, t: p.currentTime };
     });
     check(label + ': plays before the recording is complete, its sound streamed live (' + a.mime + ')',
       recorder.exitCode === null && /\/yt\/api\/test\/live\/[0-9a-f]{8}\.(opus|mp3)\?v=/.test(a.src) &&
       a.mime === (mp3 ? 'audio/mpeg' : 'audio/ogg; codecs=opus'), JSON.stringify(a));
-    await page.mouse.click(500, 300); // the controls
-    await page.click('#fwd10');
-    const toastText = await page.textContent('#toast');
-    const after = await page.evaluate(() => window.TStreamApp.player.currentTime);
-    check(label + ': no skipping in a live stream (says so)', !a.canSeek && /No skipping/.test(toastText) &&
-      after - a.t < 3, toastText + ' ' + a.t + ' -> ' + after);
-    await followPlayback(page, label, 'webcodecs', ended, true);
-    const fin = await page.evaluate(() => ({ canSeek: window.TStreamApp.player.canSeek(), dur: window.TStreamApp.player.duration }));
-    check(label + ': at the end, all of it (' + fin.dur.toFixed(1) + ' s) and the finished sound can seek',
-      fin.canSeek && Math.abs(fin.dur - SECONDS) < 0.5, JSON.stringify(fin));
+    const liveNow = () => page.evaluate(() => {
+      const p = window.TStreamApp.player;
+      return fetch('yt/api/test').then((r) => r.json()).then((j) => ({ src: p.audio.currentSrc, base: p.audioBase,
+        t: p.currentTime, state: p.state, live: p.live, recorded: j.recorded, behind: j.recorded - p.currentTime }));
+    });
+    let from = 0;
+    if (!mp3) {
+      // skipping back while it is recorded: the sound from that place, the picture with it
+      await page.waitForFunction(() => window.TStreamApp.player.currentTime > 13, null, { timeout: 30000 });
+      await page.mouse.click(500, 300); // the controls
+      await page.click('#back10');
+      await page.waitForFunction(() => {
+        const p = window.TStreamApp.player;
+        return p.state === 'playing' && /[?&]cut=\d+/.test(p.audio.currentSrc);
+      }, null, { timeout: 15000 }).catch(() => null);
+      const k = await liveNow();
+      check(label + ': -10 s while it is recorded plays from there, its sound from that place (from ' +
+        k.base.toFixed(2) + ' s)', k.live && k.state === 'playing' && k.base > 1.5 && k.base < 5 && k.t < 7,
+        JSON.stringify(k));
+    } else {
+      // a page opened (or reloaded) once it has been recording a while: starts near where it has got to
+      await page.waitForFunction(() => window.TStreamApp.player.currentTime > 9, null, { timeout: 30000 });
+      await page.goto(base + '?test=' + name);
+      await page.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+        { timeout: 30000, polling: 100 });
+      const k = await liveNow();
+      from = k.base;
+      check(label + ': reloaded once it has recorded ' + k.recorded.toFixed(1) + ' s: joins it, and plays ' +
+        k.behind.toFixed(1) + ' s behind the recording, not from the start', k.live && k.base > 5 && k.behind < 8 &&
+        /[?&]cut=\d+/.test(k.src), JSON.stringify(k));
+    }
+    await followPlayback(page, label, 'webcodecs', ended, true, from);
+    const fin = await page.evaluate(() => ({ dur: window.TStreamApp.player.duration }));
+    check(label + ': at the end, all of it (' + fin.dur.toFixed(1) + ' s)', Math.abs(fin.dur - SECONDS) < 0.5,
+      JSON.stringify(fin));
     await page.evaluate(() => window.TStreamApp.player.seek(10));
     await page.evaluate(() => window.TStreamApp.player.play());
     await page.waitForFunction(() => {
@@ -425,6 +457,62 @@ async function followPlayback(toy, label, backend, ended, live) {
     recorder.kill();
     await page.close();
   }
+
+  console.log('the test folder watched: the page waits for a video, a recording starts by itself, ' +
+    'the next replaces it');
+  const tdir = path.join(root, 'test');
+  fs.copyFileSync(path.join(tdir, 'video.mp4'), path.join(root, 'rec-src.mp4'));
+  for (const n of fs.readdirSync(tdir)) if (/\.(mp4|mkv|ts)$/.test(n)) fs.unlinkSync(path.join(tdir, n));
+  const cfgPath = path.join(root, 'config.json');
+  const setWatch = (on) => {
+    const c = JSON.parse(fs.readFileSync(cfgPath));
+    c.testFolder = { autoStart: on, keepNewest: on };
+    fs.writeFileSync(cfgPath + '.tmp', JSON.stringify(c));
+    fs.renameSync(cfgPath + '.tmp', cfgPath);
+  };
+  setWatch(true);
+  const toy7 = await toyCtx.newPage();
+  toy7.on('pageerror', (e) => errors.push('toy7: ' + e));
+  await toy7.goto(base + '?test');
+  const waiting = await toy7.waitForFunction(() => {
+    const t = document.getElementById('preptext').textContent;
+    return !document.getElementById('prep').hidden && /Waiting for a video in the test folder/.test(t) && t;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check('plain ?test, no video there: waits for one (' + waiting + ')', !!waiting, waiting);
+  const recordTo = (name) => spawn('ffmpeg', ['-v', 'error', '-y', '-re', '-i', path.join(root, 'rec-src.mp4'),
+    '-c:v', 'copy', '-c:a', 'pcm_s16le', '-f', 'matroska', path.join(tdir, name)]);
+  const cam1 = recordTo('cam1.mkv');
+  const tCam = Date.now();
+  await toy7.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 30000, polling: 100 });
+  check('a recording arriving plays on the waiting page by itself (' + ((Date.now() - tCam) / 1000).toFixed(1) +
+    ' s after it started)', true);
+  await toy7.waitForFunction(() => window.TStreamApp.player.currentTime > 8, null, { timeout: 30000 });
+  const lag = await toy7.evaluate(() => fetch('yt/api/test').then((r) => r.json()).then((j) => ({
+    auto: j.auto, file: j.file, recorded: j.recorded, t: window.TStreamApp.player.currentTime,
+    dbg: document.getElementById('debugtext').textContent })));
+  check('... started by the Pi as the file arrived; ' + (lag.recorded - lag.t).toFixed(1) + ' s behind the recording',
+    lag.auto && lag.file === 'cam1.mkv' && lag.recorded - lag.t < 8 && /s behind the recording/.test(lag.dbg) &&
+    /started by the Pi/.test(lag.dbg) && /level {4}its sound: max/.test(lag.dbg) && /clock steps/.test(lag.dbg),
+    JSON.stringify(lag));
+  const cam2 = recordTo('cam2.mkv');
+  const switched = await toy7.waitForFunction(() => {
+    const p = window.TStreamApp.player;
+    return p && p.state === 'playing' && /source {3}cam2\.mkv/.test(document.getElementById('debugtext').textContent);
+  }, null, { timeout: 30000, polling: 100 }).then(() => true, () => false);
+  const from2 = await toy7.evaluate(() => {
+    window.__rec = [];
+    window.__wrong = 0;
+    return window.TStreamApp.player.currentTime;
+  });
+  check('the next recording replaces it on the page by itself, and the first file is removed',
+    switched && !fs.existsSync(path.join(tdir, 'cam1.mkv')) && fs.existsSync(path.join(tdir, 'cam2.mkv')),
+    fs.readdirSync(tdir).join(' '));
+  await followPlayback(toy7, 'watched folder, cam2.mkv', 'webcodecs', ended, true, from2 + 1);
+  cam1.kill();
+  cam2.kill();
+  setWatch(false);
+  await toy7.close();
   await toy5.close();
 
   console.log('the toy\'s secret Funnel link');

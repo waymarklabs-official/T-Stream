@@ -144,7 +144,10 @@ file with sound only doesn't count) once the first 8 seconds are ready. If the
 Pi is already converting it, the page joins that (a reload too) instead of
 starting over; add `restart=1` to start over. With no video there yet, the page
 waits and starts by itself when one arrives, and when a newer one arrives while
-it plays, it moves on to that one. The first tap goes full screen (browsers only
+it plays, it moves on to that one. Two screens can have the page open (the toy
+and a phone): they share one conversion, in a sound both can play (MP3 if they
+have no other in common). If one of them can't play the other's at all (a
+different picture format), the one opened last plays it and the other says so. The first tap goes full screen (browsers only
 allow that after a tap). If the page is loaded 4 times within 30
 seconds (the browser reloading it by itself), it waits for a tap instead of
 starting the test again each time, and says so. The debug box shows the file's streams,

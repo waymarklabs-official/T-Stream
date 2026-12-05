@@ -1583,7 +1583,7 @@ def _youtube_route(self, method, api, u):
         return self.send(200, yt.test(str(d.get("file") or ""), str(d.get("sound") or ""), str(d.get("kind", "")),
                                       [str(a) for a in audio], d.get("speed"), str(d.get("title") or ""),
                                       video_id("yt"), thumb_file, None if thumb_file else video_id("thumb"),
-                                      restart=bool(d.get("restart"))))
+                                      restart=bool(d.get("restart")), join_only=bool(d.get("join"))))
     raise Http(404, "not found")
 
 

@@ -412,14 +412,15 @@ class YouTube:
 
     # ------------------------------------------------------------ testing ---
     def test(self, name, sound, kind, audio_ok, speed=0, title="", yt_id=None, thumb_file=None, thumb_id=None,
-             restart=False):
+             restart=False, join_only=False):
         """The testing page: converts ROOT/test/<name> exactly like a tapped
         YouTube video (it takes the one conversion slot) and returns its
         status. sound: another file there to use as the sound; speed: KB/s to
         feed the picture at, like a download (0: all of it at once); yt_id: a
         YouTube video whose title and picture to show. The same test asked
         for again (a reload, or the watcher started it already) is joined,
-        not started over, unless restart."""
+        not started over, unless restart. join_only: only join (a page
+        following a test another screen started), never start one (409)."""
         if kind not in KINDS:
             raise self.Http(400, "bad kind")
         audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
@@ -433,21 +434,34 @@ class YouTube:
             speed = float(speed or 0)
         except (TypeError, ValueError):
             raise self.Http(400, "speed is KB per second, e.g. 300")
-        self._remember_toy(kind, audio_ok)
         return self._start_test(path, kind, audio_ok, (sound_path, max(0.0, speed), clean_query(title), yt_id,
-                                                       thumb_file, thumb_id), join=not restart)
+                                                       thumb_file, thumb_id), join=not restart, join_only=join_only)
 
-    def _start_test(self, path, kind, audio_ok, ask, join=True, auto=False):
-        b = TestBuild(self, kind, audio_ok, path, *ask, auto=auto)
+    def _start_test(self, path, kind, audio_ok, ask, join=True, auto=False, join_only=False):
+        """Joins the running test when it is this one and this screen can
+        play it, else starts it. Two screens on the testing page (the toy
+        and a phone) that play different sounds would otherwise start it
+        over for each other again and again: the same test for a screen that
+        can't play its sound starts over in a sound both can play (MP3 at
+        least), and a page that follows a test another screen started only
+        joins (join_only: 409 if it can't play it)."""
         with self.lock:
             old = self.build
-            if join and isinstance(old, TestBuild) and old.joinable(path, kind, audio_ok, ask):
-                b = old
-            else:
-                if old and old.state not in ("done", "failed"):
-                    old.cancel()
-                self.build = b
-                b.start()
+            same = join and isinstance(old, TestBuild) and old.same_test(path, kind, ask)
+            if same and (old.plays_on(audio_ok) or join_only and old.state == "failed"):
+                return old.status()
+            if join_only:
+                raise self.Http(409, "Another screen started this test again, for a picture or sound this screen "
+                                     "can't play. Reload to play it here (it then starts over).")
+            if same and old.state != "failed":  # (both screens can play this)
+                audio_ok = [a for a in audio_ok if a in old.audio_ok] or ["mp3"]
+            b = TestBuild(self, kind, audio_ok, path, *ask, auto=auto)
+            if old and old.state not in ("done", "failed"):
+                old.cancel()
+            self.build = b
+            b.start()
+        if not auto:
+            self._remember_toy(kind, audio_ok)  # what the watcher starts the next arrival in
         return b.status()
 
     def _remember_toy(self, kind, audio_ok):
@@ -1075,6 +1089,16 @@ def still_written(path):
         return False
 
 
+def is_empty(path):
+    """A test file with nothing in it yet: a recorder may hold its first
+    seconds back (ffmpeg does, up to 10 s, while one of its streams has
+    nothing yet), so it is waited for however long it is unchanged."""
+    try:
+        return os.path.getsize(path) == 0
+    except OSError:
+        return False
+
+
 def file_ident(path):
     """Which file this is: another one copied in under the same name is
     another file."""
@@ -1415,11 +1439,19 @@ class TestBuild(Build):
     def same_file(self, path):
         return self.path == path and self.ident is not None and self.ident == file_ident(path)
 
-    def joinable(self, path, kind, audio_ok, ask):
+    def same_test(self, path, kind, ask):
         """A page asking for this test again (a reload, the toy after the
-        watcher started it): it joins this one instead of starting over."""
-        return (self.state != "failed" and not self.cancelled and self.same_file(path) and self.kind == kind
-                and set(self.audio_ok) <= set(audio_ok) and self.ask == ask)
+        watcher started it, another screen): it joins this one, if it can
+        play it (plays_on), instead of starting over."""
+        return not self.cancelled and self.same_file(path) and self.kind == kind and self.ask == ask
+
+    def plays_on(self, audio_ok):
+        """A screen that plays these sounds can play this test: its sound is
+        one of them (or, until that is decided, all it may be are)."""
+        if self.state == "failed":
+            return False
+        fmt = (self.audio or {}).get("format")
+        return fmt in audio_ok if fmt else set(self.audio_ok) <= set(audio_ok)
 
     def _segment_seconds(self, cfg):
         base = float(cfg["segmentSeconds"])
@@ -1439,7 +1471,7 @@ class TestBuild(Build):
                             os.remove(p)
                         except OSError:
                             pass
-        info = self._wait_readable() if still_written(self.path) else None
+        info = self._wait_readable() if still_written(self.path) or is_empty(self.path) else None
         self.writing = info is not None
         if info is None:
             info = prep.probe(self.path)
@@ -1503,10 +1535,12 @@ class TestBuild(Build):
         until it is complete: that is waited for, then converted like a
         finished file."""
         alone = None  # when the picture was first readable without a sound track
-        while still_written(self.path):
+        while still_written(self.path) or is_empty(self.path):
             if self.cancelled:
                 raise RuntimeError("cancelled")
-            if moov_last(self.path):
+            if is_empty(self.path):
+                self.wait_reason = "nothing written to it yet"
+            elif moov_last(self.path):
                 self.wait_reason = "it is an MP4 with its index at the end, which comes last"
             else:
                 self.wait_reason = "too little of it to read yet"

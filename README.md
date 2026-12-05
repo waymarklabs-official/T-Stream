@@ -146,17 +146,16 @@ Add these after `?test`, joined with `&`:
 | `backend=mpeg1` | test the MPEG-1 decoder instead of H.264 |
 | `debug=0` | hide the debug box |
 
-**A file that is still being copied or downloaded** (changed in the last 10
-seconds) is followed as it grows, the way the YouTube player follows its
-download. It counts as complete once it has not changed for 10 seconds:
+Files with the sound inside them are fine as they are: the page takes the
+sound out by itself.
 
-- **Picture and sound in separate files** (give the sound with `audio=`): it
-  plays while the picture is still being written, like YouTube.
-- **Sound inside the same file**: it converts as the file arrives but plays only
-  once the file is complete, because the sound needs the whole file.
-- **An ordinary MP4 still being copied**: it waits for the copy to finish
-  before starting ("Waiting for ... to finish copying"), because MP4 writes its
-  index last.
+**A file that is still being copied or downloaded** (it changed in the last 10
+seconds) is waited for: "Waiting for video.mp4 to finish copying". Once it has
+not changed for 10 seconds, it converts and plays live like any other test
+(use `speed=` to feed it like a download). The sound needs the whole file, so
+playing can't start before the copy ends. If the sound comes from another,
+finished file (`audio=`), the picture is followed while it is still being
+written and plays at once, like YouTube.
 
 Only one conversion runs at a time, so a test stops a YouTube video that is
 converting (and the other way round). The test folder is made by

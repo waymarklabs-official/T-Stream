@@ -239,14 +239,16 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   folder, else `prep.make_thumb`. `GET /yt/api/test` adds the timings and the
   source's streams for the page's debug box.
   A test file changed in the last 10 s (`WRITING_SECONDS`,
-  `TSTREAM_TEST_SETTLE` in tests) is still being written. The build waits
-  (state `waiting`) until it can be read: an MP4 with its index last can't be
-  read until it is complete. Then the copier follows it (at `speed`, or as
-  fast as it can) until it has not changed for that long. Its manifest
-  duration is the length so far, or the sound file's length if that is
-  longer, and never less than what is converted. Sound from `sound` is used
-  at once; the file's own sound, or silence as long as it, is made only once
-  the copy is complete, as for YouTube's one-file format.
+  `TSTREAM_TEST_SETTLE` in tests) is still being written. Without `sound`,
+  the build waits (state `waiting`) until the file has not changed for that
+  long, then converts it like a finished file. Its own sound, or silence as
+  long as it, needs all of it, and converting the picture meanwhile would
+  leave nothing to play live. With `sound`, the picture is followed as it
+  grows: once it can be read (an MP4 whose index comes last can't be read
+  until it is complete), the copier follows it, at `speed` or as fast as it
+  can, until it has not changed for that long. The manifest's duration is
+  then the length so far, or the sound file's length if that is longer, and
+  never less than what is converted.
 
 ## How prep runs FFmpeg
 
@@ -315,11 +317,11 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # cache + eviction, cancel, quick taps A-B-A, offline, expired sign-in;
                         # testing page: MP4 with its index last fed slowly, AAC/Opus/MP3/silence,
                         # sound from another file, titles and pictures, bad names, files still being
-                        # copied or written (followed, or waited for)
+                        # copied (waited for, then live) or written with another sound (followed)
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
                         # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
-                        # the testing page (?test) the same way, full screen on the first tap, and
-                        # on a file still being written
+                        # the testing page (?test) the same way, full screen on the first tap, an MP4
+                        # still being copied, a picture still being written
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

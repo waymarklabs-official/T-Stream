@@ -1010,7 +1010,7 @@ class TestBuild(Build):
             raise RuntimeError("%s has no picture." % self.file)
         sinfo = prep.probe(self.sound_path) if self.sound_path else None
         self.duration = prep.source_duration(info, self.path)
-        if self.writing:  # its length so far; the sound's, when that comes from a finished file
+        if self.writing:  # its length so far, or its sound file's
             self.duration = max(self.duration or 0, (sinfo and prep.source_duration(sinfo, self.sound_path)) or 0) or 1.0
         elif not self.duration or self.duration > MAX_SECONDS:
             raise RuntimeError("This video is too long (over 4 hours) or has no length.")
@@ -1048,30 +1048,23 @@ class TestBuild(Build):
                 cerr.seek(0)
                 return RuntimeError("Copying %s failed: %s" % (self.file, cerr.read().decode("utf-8", "replace")[-300:]))
 
-            def sound():
-                if self.sound_path or not self.writing:
-                    return self._sound_file(self.sound_path or self.path)
-                # its own sound (or silence as long as it): only once all of it is written,
-                # like YouTube's one-file format
-                if copier.wait() != 0:
-                    return  # the picture's thread reports this
-                self.duration = prep.source_duration(prep.probe(dest), dest) or self.duration
-                if self.duration > MAX_SECONDS:
-                    raise RuntimeError("This video is too long (over 4 hours).")
-                self._sound_file(dest)
-
-            self._convert(dest, copier, copy_error, 0 if self.writing else os.path.getsize(src), src_fps, sound)
+            self._convert(dest, copier, copy_error, 0 if self.writing else os.path.getsize(src), src_fps,
+                          lambda: self._sound_file(self.sound_path or self.path))
         self.t_done = time.time() - self.t0
         self.state, self.pct = "done", 100
 
     def _wait_readable(self):
         """For a file still being written: its streams, once they can be read
-        (an MP4 has its index at the end until it is complete), or None when
-        the writing stopped first."""
+        while it grows, or None once it is complete. Only a picture whose
+        sound comes from another file is followed as it grows. A file's own
+        sound needs all of the file, so that file is waited for and then
+        converted live like a finished one (else it would be converted by the
+        time its sound could play). An MP4 also has its index at the end until
+        it is complete."""
         while still_written(self.path):
             if self.cancelled:
                 raise RuntimeError("cancelled")
-            if not moov_last(self.path):
+            if self.sound_path and not moov_last(self.path):
                 try:
                     info = self.app.prep.probe(self.path)
                     if video_stream(info):

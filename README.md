@@ -117,6 +117,39 @@ shows them in the T-Stream page, thumbnails included.
   the toy the tab (or ask for a "no search" switch).
 - Live streams and premieres are left out; videos over 4 hours are refused.
 
+### Testing page
+
+For trying the convert-while-playing path with your own files: copy a video
+to the Pi's test folder, then open the toy page with `?test` added.
+
+```
+scp clip.mp4 <user>@<pi-name>.local:/srv/canvas-player/test/video.mp4
+```
+
+`http://<pi-address>/?test` (or the toy's secret link with `?test` after the last
+`/`) starts converting `video.mp4` from that folder as soon as the page loads,
+exactly as a tapped YouTube video, and plays it once the first 8 seconds are
+ready. The first tap goes full screen (browsers only allow that after a tap).
+Reload to run it again from the start. The debug box shows the file's streams,
+how fast it converted, when it became playable, and the usual sync numbers.
+
+Add these after `?test`, joined with `&`:
+
+| | |
+|---|---|
+| `test=<file>` | another file in the test folder (`?test=long.mkv`) |
+| `title=<text>` | the title shown |
+| `yt=<video or link>` | a YouTube video's title and picture (`yt=https://youtu.be/...`) |
+| `thumb=<file or link>` | the picture: `cover.jpg`/`.png`/`.webp` in the test folder, or a YouTube video. Without it: `<name>.jpg` or `thumb.jpg` there, else a frame of the video |
+| `audio=<file>` | the sound from another file there (mix any picture with any sound) |
+| `speed=<KB/s>` | feed the picture in at this speed, like a download (`speed=300`); slower than the video's bitrate makes playback catch up and wait |
+| `backend=mpeg1` | test the MPEG-1 decoder instead of H.264 |
+| `debug=0` | hide the debug box |
+
+Only one conversion runs at a time, so a test stops a YouTube video that is
+converting (and the other way round). The test folder is made by
+`tstream update`; the last test's output is replaced by the next one.
+
 ### 5. Away from home (Tailscale)
 
 Run `remote-on` on the Pi once (the Pi on a Wi-Fi with internet). It installs

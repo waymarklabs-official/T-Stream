@@ -90,6 +90,13 @@ async function playToEnd(toy, title, label, backend) {
     return !p.hidden && document.getElementById('preptext').textContent;
   }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
   check(label + ': "Getting it ready" while the Pi starts', /ready/.test(prep || ''), prep);
+  // played to the end: the app goes back to the YouTube grid by itself
+  await followPlayback(toy, label, backend, () => !document.getElementById('home').hidden);
+}
+
+// From the tap to the end (ended(), in the page): starts while converting,
+// every frame right, in sync, waits at the conversion edge.
+async function followPlayback(toy, label, backend, ended) {
   const t0 = Date.now();
   await toy.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
     { timeout: 60000, polling: 100 });
@@ -101,8 +108,7 @@ async function playToEnd(toy, title, label, backend) {
   check(label + ': playing after ' + (startMs / 1000).toFixed(1) + ' s, while still converting (' +
     first.avail.toFixed(0) + ' of ' + first.dur.toFixed(0) + ' s ready)', first.growing && first.avail < first.dur, JSON.stringify(first));
   check(label + ': decoded with ' + backend, first.backend === backend, first.backend);
-  // played to the end: the app goes back to the YouTube grid by itself
-  await toy.waitForFunction(() => !document.getElementById('home').hidden, null, { timeout: 120000, polling: 250 });
+  await toy.waitForFunction(ended, null, { timeout: 120000, polling: 250 });
   const r = await toy.evaluate(() => ({ rec: window.__rec.splice(0), wrong: window.__wrong, states: window.__states.splice(0),
     avail: window.__avail.splice(0) }));
   // as in tools/e2e.js: steady playback strictly; the audio clock's start-up
@@ -246,6 +252,39 @@ async function playToEnd(toy, title, label, backend) {
   const kinds = fs.readdirSync(path.join(root, 'site', 'media', 'yt'));
   check('both kinds converted on the Pi', kinds.includes('h264') && kinds.includes('mpeg1'), kinds.join(' '));
   await toy2.close();
+
+  console.log('the testing page (?test): ROOT/test/video.mp4 (H.264, AAC) fed like a slow download');
+  const size = fs.statSync(path.join(root, 'test', 'video.mp4')).size;
+  const kbs = Math.max(1, Math.floor(size / 1024 / SECONDS * 0.7)); // slower than it plays: waits at the edge
+  const toy5 = await toyCtx.newPage();
+  toy5.on('pageerror', (e) => errors.push('toy5: ' + e));
+  await toy5.goto(base + '?test&title=Test%20clip&thumb=cover.png&speed=' + kbs);
+  const prepText = await toy5.waitForFunction(() => {
+    const p = document.getElementById('prep');
+    return !p.hidden && document.getElementById('preptext').textContent;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check('test page: starts converting by itself (' + prepText + ')', /video\.mp4/.test(prepText || ''), prepText);
+  check('test page: the title given', (await toy5.textContent('#title')) === 'Test clip');
+  const poster = await toy5.waitForFunction(() => {
+    const i = document.getElementById('poster');
+    return /\/thumb\.png$/.test(i.src) && i.complete && i.naturalWidth > 0 && i.src;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check('test page: its picture (thumb=cover.png)', !!poster, poster);
+  check('test page: debug box open', await toy5.isVisible('#debug'));
+  await toy5.mouse.click(500, 300);
+  check('test page: the first tap goes full screen', await toy5.waitForFunction(() => !!document.fullscreenElement,
+    null, { timeout: 5000 }).then(() => true, () => false));
+  await followPlayback(toy5, 'test page', 'webcodecs',
+    () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended');
+  await toy5.waitForFunction(() => /convert {2}finished/.test(document.getElementById('debugtext').textContent),
+    null, { timeout: 5000 }).catch(() => null);
+  const dbg = await toy5.textContent('#debugtext');
+  check('test page: debug box shows the source and the conversion',
+    /source {3}video\.mp4: h264 854x480 30 fps, aac/.test(dbg) && /convert {2}finished +\d+ segments/.test(dbg) &&
+    /playable after \d/.test(dbg), dbg);
+  check('test page: stays on the player at the end', await toy5.isVisible('#player') && !(await toy5.isVisible('#home')));
+  await toy5.screenshot({ path: path.join(root, 'shot-yt-testpage.png') });
+  await toy5.close();
 
   console.log('the toy\'s secret Funnel link');
   speed(4000000);

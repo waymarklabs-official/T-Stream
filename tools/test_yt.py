@@ -6,13 +6,15 @@ A fake yt-dlp serves a Home feed, Subscriptions, search results and two
 YouTube's own) and a beeping sound (Opus in WebM), each delivered slowly like
 a real download. Checks that a tapped video becomes playable while it is
 still converting, that every frame and beep of the result is right, the
-sound formats, the cache, cancelling, errors and sign-in.
+sound formats, the cache, cancelling, errors and sign-in. Then the testing page's API (the toy page with ?test): files from
+ROOT/test/ through the same conversion.
 
     tools/test_yt.py [--keep]          (needs ffmpeg and PyAV)
     tools/test_yt.py --setup ROOT      (only make the root: tools/e2e-add.sh --yt)
 """
 
 import glob
+import http.server
 import json
 import os
 import shutil
@@ -20,13 +22,16 @@ import socket
 import subprocess
 import sys
 import tempfile
+import threading
 import time
+import urllib.parse
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "tools"))
 sys.path.insert(0, os.path.join(REPO, "prep"))
 import check_prep  # noqa: E402
 import make_test_media  # noqa: E402
+import prep  # noqa: E402
 import test_add  # noqa: E402
 
 SECONDS = 24
@@ -133,6 +138,44 @@ def make_media(d):
                         ("audio.m4a", ["-c:a", "aac", "-b:a", "128k"])):
         subprocess.run(["ffmpeg", "-v", "error", "-y", "-f", "lavfi", "-i", make_test_media.BEEPS % SECONDS]
                        + codec + [os.path.join(d, name)], check=True)
+
+
+def make_test_folder(d):
+    """ROOT/test/ for the testing page: an ordinary MP4 (H.264 and AAC, its
+    index at the end), the same picture alone in an MKV, beeps alone in a
+    WebM, and pictures."""
+    os.makedirs(d, exist_ok=True)
+
+    def ff(args):
+        subprocess.run(["ffmpeg", "-v", "error", "-y"] + args, check=True)
+
+    ff(["-f", "lavfi", "-i", "testsrc2=size=854x480:rate=30:duration=%d" % SECONDS, "-f", "lavfi", "-i",
+        make_test_media.BEEPS % SECONDS, "-vf", make_test_media.pattern_filter(), "-map", "0:v", "-map", "1:a",
+        "-c:v", "libx264", "-preset", "veryfast", "-g", "60", "-bf", "2", "-pix_fmt", "yuv420p",
+        "-c:a", "aac", "-b:a", "128k", os.path.join(d, "video.mp4")])
+    ff(["-i", os.path.join(d, "video.mp4"), "-map", "0:v", "-c", "copy", os.path.join(d, "picture only.mkv")])
+    ff(["-f", "lavfi", "-i", make_test_media.BEEPS % SECONDS, "-c:a", "libopus", "-b:a", "96k",
+        os.path.join(d, "beeps.webm")])
+    for name, size in (("picture only.jpg", "320x180"), ("cover.png", "200x120")):
+        ff(["-f", "lavfi", "-i", "testsrc2=size=%s:rate=1:duration=1" % size, "-frames:v", "1", os.path.join(d, name)])
+
+
+class FakeOembed(http.server.BaseHTTPRequestHandler):
+    """YouTube's oEmbed: a video's title and channel."""
+
+    def do_GET(self):
+        u = urllib.parse.urlsplit(self.path)
+        url = urllib.parse.parse_qs(u.query).get("url", [""])[0]
+        vid = urllib.parse.parse_qs(urllib.parse.urlsplit(url).query).get("v", [""])[0]
+        body = json.dumps({"title": "Oembed title of %s" % vid, "author_name": "Oembed channel"}).encode()
+        self.send_response(200 if u.path == "/oembed" and vid else 404)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, *a):
+        pass
 
 
 def check_item(c, root, key, kind, audio_ext):
@@ -371,13 +414,119 @@ def run(port, root):
     st2, j2, _ = toy.req("GET", "/yt/api/feed/home", raw=True)
     check("signed out: Home feed asks for sign-in", st == 200 and st2 == 403, (st, st2))
 
+    test_page(toy, root)
+
+
+def test_page(toy, root):
+    print("testing page (?test)")
+    tdir = os.path.join(root, "test")
+    out = os.path.join(root, "site", "media", "yt", "_test")
+
+    def start(body, raw=False):
+        return toy.req("POST", "/yt/api/test", dict({"kind": "h264", "audio": ["mp4", "mp3"]}, **body), raw=raw)
+
+    def finish(timeout=120):
+        wait_for(lambda: toy.get("/yt/api/test")[1].get("finished") or toy.get("/yt/api/test")[1].get("state")
+                 == "failed", timeout)
+        return toy.get("/yt/api/test")[1]
+
+    st, j, _ = toy.req("POST", "/yt/api/test", {"kind": "h264"}, headers={}, raw=True)
+    check("needs the page's header (other sites can't start it)", st == 403, (st, j))
+    st, j, _ = start({"file": "../state/add-pin.txt"})
+    check("a path, not a file name -> 400", st == 400, (st, j))
+    st, j, _ = start({"file": ".hidden"})
+    check("a hidden name -> 400", st == 400, (st, j))
+    st, j, _ = start({"file": "nothing.mp4"})
+    check("a missing file -> says where, and what is there", st == 404 and tdir in j.get("error", "")
+          and "video.mp4" in j.get("error", "") and "beeps.webm" in j.get("error", ""), (st, j))
+    st, j, _ = start({"yt": "not a link"})
+    check("yt= that isn't YouTube -> 400", st == 400 and "yt=" in j.get("error", ""), (st, j))
+    st, j, _ = start({"thumb": "cover.gif"})
+    check("thumb= neither a picture nor YouTube -> 400", st == 400, (st, j))
+    st, j, _ = start({"speed": "fast"})
+    check("speed= not a number -> 400", st == 400, (st, j))
+
+    # 1. the defaults (video.mp4), fed slowly like a download, YouTube's title and picture
+    with open(os.path.join(root, "state", "yt-thumbs", "testvideo01.jpg"), "wb") as f:
+        f.write(b"\xff\xd8 youtube picture")
+    size = os.path.getsize(os.path.join(tdir, "video.mp4"))
+    kbs = max(1, size // 1024 // 10)  # 10 s to arrive, the conversion is faster
+    st, j, _ = start({"file": "", "yt": "https://youtu.be/testvideo01?t=3", "speed": kbs})
+    check("started: video.mp4 by default", st == 200 and j.get("file") == "video.mp4"
+          and j.get("state") in ("starting", "downloading"), (st, j))
+    first = {}
+
+    def playable():
+        s = toy.get("/yt/api/test")[1]
+        if s.get("state") == "ready" and not first:
+            first.update(s, growing=json.load(open(os.path.join(out, "manifest.json")))["growing"])
+        return s.get("finished") or s.get("state") == "failed"
+    wait_for(playable, 120, every=0.2)
+    j = toy.get("/yt/api/test")[1]
+    check("playable while the picture is still arriving", first.get("growing") and not first.get("finished")
+          and first.get("readyAfter") is not None and first["readyAfter"] < j.get("elapsed", 0) - 2,
+          (first.get("readyAfter"), j.get("elapsed")))
+    check("finished", j.get("finished") and j.get("state") == "ready" and j.get("segments") >= 6, j)
+    check("title and channel from YouTube (yt=)", j.get("title") == "Oembed title of testvideo01"
+          and j.get("channel") == "Oembed channel", j)
+    check("YouTube's picture", j.get("thumb", "").startswith("media/yt/_test/") and open(
+        os.path.join(root, "site", j["thumb"]), "rb").read() == b"\xff\xd8 youtube picture", j.get("thumb"))
+    check("source described, index at the end rewritten to stream it", "video.mp4: h264 854x480 30 fps, aac 1 ch"
+          in j["source"][0] and "index at the end" in j["source"][0], j.get("source"))
+    m = check_item(toy, root, "_test", "h264", ".m4a")
+    check("manifest marks it YouTube's", m.get("youtube") == "testvideo01" and m["title"] ==
+          "Oembed title of testvideo01", m)
+    _, w, _ = toy.get("/yt/api/watched?kind=h264&audio=mp4,mp3")
+    check("not in Watched", "test" not in [i["id"] for i in w.get("items", [])], w)
+
+    # 2. all at once, MPEG-1, a toy without AAC: MP3; a frame for its picture
+    old = m["v"]
+    st, j, _ = start({"file": "video.mp4", "kind": "mpeg1", "audio": ["opus", "mp3"]})
+    j = finish()
+    check("all at once: finished, title from the file name", j.get("finished") and j.get("title") == "video"
+          and j.get("speed") == 0, j)
+    check_item(toy, root, "_test", "mpeg1", ".mp3")
+    check("a frame of the video as its picture", j.get("thumb", "").endswith(".jpg") and os.path.getsize(
+        os.path.join(root, "site", j["thumb"])) > 1000, j.get("thumb"))
+    check("the last test's files are gone", sorted(os.listdir(out)) == sorted(["manifest.json", j["manifest"]
+          .split("v=")[1]]) and old not in os.listdir(out), os.listdir(out))
+
+    # 3. the picture alone with beeps from another file, its own title, picture <name>.jpg
+    st, j, _ = start({"file": "picture only.mkv", "sound": "beeps.webm", "audio": ["opus", "mp3"],
+                      "title": "My title\x07"})
+    j = finish()
+    check("sound from another file (audio=)", j.get("finished") and j.get("sound") == "beeps.webm"
+          and "sound from beeps.webm: opus" in " ".join(j.get("source", [])), j)
+    check("the title given is kept", j.get("title") == "My title", j.get("title"))
+    check_item(toy, root, "_test", "h264", ".opus")
+    check("<name>.jpg in the folder as its picture", open(os.path.join(root, "site", j["thumb"]), "rb").read() ==
+          open(os.path.join(tdir, "picture only.jpg"), "rb").read(), j.get("thumb"))
+
+    # 4. no sound at all: silence as long as the picture; thumb= a file there
+    st, j, _ = start({"file": "picture only.mkv", "kind": "mpeg1", "audio": ["mp3"], "thumb": "cover.png"})
+    j = finish()
+    m = json.load(open(os.path.join(out, "manifest.json")))
+    a = os.path.join(out, m["audio"][0]["src"])
+    check("no sound: silence as long as the picture", j.get("finished") and a.endswith(".mp3") and
+          abs(prep.media_duration(a) - SECONDS) < 0.2 and not check_prep.beep_onsets(a), (j, a))
+    check("thumb=cover.png", j.get("thumb", "").endswith("/thumb.png"), j.get("thumb"))
+
+    # 5. a YouTube tap cancels a test; the test's status then says so
+    st, j, _ = start({"file": "video.mp4", "speed": 50})
+    toy.req("POST", "/yt/api/play", {"id": "testcancel1", "kind": "h264", "audio": ["opus", "mp3"]})
+    _, j, _ = toy.get("/yt/api/test")
+    check("a YouTube video started meanwhile -> test status none", j.get("state") == "none", j)
+
 
 def unit(root):
     """The cache outside the server: eviction and a restart's clean-up."""
     sys.path.insert(0, os.path.join(REPO, "add"))
     import ytplay
 
+    uroot = os.path.join(root, "unit")
+
     class App:
+        root = uroot
         media = os.path.join(root, "unit", "media")
         incoming = os.path.join(root, "unit", "incoming")
         state = os.path.join(root, "unit", "state")
@@ -434,6 +583,7 @@ def setup(root):
     with open(os.path.join(root, "yt-dlp", "bin", "yt-dlp"), "w") as f:
         f.write(FAKE_YTDLP)
     make_media(os.path.join(root, "fake-media"))
+    make_test_folder(os.path.join(root, "test"))
 
 
 def main():
@@ -445,7 +595,9 @@ def main():
     print("root:", root)
     setup(root)
     port = test_add.free_port()
-    env = dict(os.environ, FAKE_ROOT=root)
+    oembed = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOembed)
+    threading.Thread(target=oembed.serve_forever, daemon=True).start()
+    env = dict(os.environ, FAKE_ROOT=root, TSTREAM_YT_OEMBED="http://127.0.0.1:%d/oembed" % oembed.server_port)
     log = open(os.path.join(root, "addserver.log"), "w")
     srv = subprocess.Popen([sys.executable, "-u", os.path.join(REPO, "add", "addserver.py"), "--root", root,
                             "--port", str(port), "--prep-dir", os.path.join(REPO, "prep")],

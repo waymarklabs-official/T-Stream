@@ -409,7 +409,10 @@
       if (s.state === 'failed') return prepFailed(s.error || 'It could not be converted.');
       if (s.state === 'none') return prepFailed('Another video was started on the video box.');
       if (s.state !== 'ready') {
-        showPrep(s.pct || 0, (s.state === 'downloading' ? 'Feeding ' : 'Converting ') + (s.file || file) + '...');
+        var f = s.file || file, mb = s.size ? ' (' + (s.size / 1e6).toFixed(1) + ' MB so far)' : '';
+        showPrep(s.pct || 0, s.state === 'waiting' ? 'Waiting for ' + f + ' to finish copying' + mb + '...'
+          : s.writing ? 'Following ' + f + ' while it is written' + mb + (s.sound ? '...' : ': it plays once complete')
+          : (s.state === 'downloading' ? 'Feeding ' : 'Converting ') + f + '...');
       } else if (!player) {
         $('prep').hidden = true;
         item.manifest = s.manifest;
@@ -441,7 +444,12 @@
       conv.toFixed(1) + ' of ' + (t.duration || 0).toFixed(1) + ' s in ' + took.toFixed(1) + ' s (' +
       (conv / took).toFixed(2) + 'x realtime)');
     out.push('         playable after ' + (t.readyAfter == null ? '-' : t.readyAfter.toFixed(1) + ' s') +
-      '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : 'all at once'));
+      '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : t.writing ? 'as it is written' : 'all at once'));
+    if (t.writing) {
+      out.push('writing  ' + (t.size / 1e6).toFixed(1) + ' MB so far; ' + (t.sound
+        ? 'plays while it is written (sound from ' + t.sound + ')'
+        : 'plays once it is complete: its sound is in it (audio=<file> plays it sooner)'));
+    }
     return out;
   }
 

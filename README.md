@@ -146,6 +146,18 @@ Add these after `?test`, joined with `&`:
 | `backend=mpeg1` | test the MPEG-1 decoder instead of H.264 |
 | `debug=0` | hide the debug box |
 
+**A file that is still being copied or downloaded** (changed in the last 10
+seconds) is followed as it grows, the way the YouTube player follows its
+download. It counts as complete once it has not changed for 10 seconds:
+
+- **Picture and sound in separate files** (give the sound with `audio=`): it
+  plays while the picture is still being written, like YouTube.
+- **Sound inside the same file**: it converts as the file arrives but plays only
+  once the file is complete, because the sound needs the whole file.
+- **An ordinary MP4 still being copied**: it waits for the copy to finish
+  before starting ("Waiting for ... to finish copying"), because MP4 writes its
+  index last.
+
 Only one conversion runs at a time, so a test stops a YouTube video that is
 converting (and the other way round). The test folder is made by
 `tstream update`; the last test's output is replaced by the next one.

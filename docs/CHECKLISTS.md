@@ -104,4 +104,5 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
 - [ ] Testing page: copy a clip to `/srv/canvas-player/test/video.mp4`, open the toy page with `?test`: it
       converts and plays; first tap goes full screen; the debug box shows the source and conversion speed
 - [ ] Testing page with `yt=<a YouTube link>`: that video's title and picture; with `speed=200`: waits at the edge
+- [ ] Testing page while a clip is still being copied in: "Waiting for ... to finish copying", then it plays all of it
 

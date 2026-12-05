@@ -250,16 +250,32 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   A test file changed in the last 10 s (`WRITING_SECONDS`,
   `TSTREAM_TEST_SETTLE` in tests) is still being written. Once ffprobe can
   read it (an MP4 whose index comes last can't be read until it is
-  complete) and it has sound (its own, or `sound`), it is followed as it
-  grows: the copier follows it, at `speed` or as fast as it can, until it
+  complete), it is followed as it grows (a picture without a sound track
+  is looked at once more, a second later, in case its sound track shows
+  up): the copier follows it, at `speed` or as fast as it can, until it
   has not changed for that long, and the feeder hands it to ffmpeg. The
   manifest's duration is the length so far (or the `sound` file's length if
   that is longer), never less than what is converted, and the player takes
   it up at each poll. Its own sound can't be cut from an incomplete file,
   so `_live_sound` runs a second ffmpeg on the same growing copy (its own
-  feeder) that encodes the sound as it comes (Opus in Ogg, else MP3;
-  `aresample=async=1:first_pts=0`, flushed every packet) into
-  `<stamp>/audio.<ext>`. The manifest's audio entry is then
+  feeder) that decodes the sound as it comes (`aresample=async=1:first_pts=0`,
+  16-bit stereo PCM, flushed every packet), and a third that encodes what
+  `_pump_sound` hands it (Opus in Ogg at a constant bitrate, else MP3) into
+  `<stamp>/audio.<ext>`. The sound is the toy's clock, so it has to keep up
+  with the picture even where the recording has none: once the decoder has
+  given nothing for 2 s (`QUIET_SECONDS`: a sound track with nothing in
+  it, or sound that stops), or it has ended, or there is no sound track at
+  all (no decoder then), the pump writes silence up to the end of the
+  converted picture, and at the end up to the picture's full length.
+  Sound decoded later for a time already filled is left out, so what
+  comes after stays in step. (Without this the toy waited 20 s for sound
+  that never came, then said it couldn't play it.) The constant bitrate
+  matters for the silence: at Opus's usual variable bitrate, silence is a
+  few hundred bytes a second, and a browser's `<audio>` waits for far more
+  than that before it starts. `GET /yt/api/test` says `nosound` (no sound
+  track: silence only), `filled` (seconds of silence put in) and `quiet`
+  (none coming now: how far the recording has got isn't known then, so
+  the debug box measures from the converted picture). The manifest's audio entry is then
   `{"live": true, "src": "../../../yt/api/test/live/<stamp>.<ext>"}`:
   `GET /yt/api/test/live/<stamp>.<ext>` sends that file from its start and
   then each new piece, with no length (HTTP/1.0: the end is the connection
@@ -268,10 +284,9 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   closed after an hour without reading). Once the
   encoder is done, the manifest names the finished file instead; the
   player's next seek, or playing again after the end, reattaches the
-  `<audio>` to it (`_leaveLive`) and seeks as usual. A file without any
-  sound and without `sound` is waited for (state `waiting`, `wait` says
-  why), then converted like a finished file: its silence needs its length.
-  An MP4 whose index comes last is waited for the same way.
+  `<audio>` to it (`_leaveLive`) and seeks as usual. An MP4 whose index
+  comes last is waited for (state `waiting`, `wait` says why), then
+  converted like a finished file.
   **Any place in the live sound:** `LiveSound` indexes the growing file as it
   is written: every Ogg page that starts a packet (0.2 s, `-page_duration`)
   and every 8th MP3 frame is a place a stream can start. `?at=<t>` answers
@@ -388,6 +403,8 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # copied (MP4 index last: waited for, then live), written with another sound
                         # (followed), recordings (MKV/Opus, TS/MP3) followed with their sound streamed
                         # live: the stream grows, then is the finished file; every frame + beep;
+                        # no sound track, an empty one, sound that stops at 8 s: silence where it
+                        # has none, as long as the picture, the beeps before it in step, steady bitrate;
                         # the live sound from a later place in step with the whole file (Opus, MP3),
                         # 2 s segments, recorded/level; no name: the newest video; a missing one
                         # lists the videos; the same test again joins it, restart starts over;
@@ -396,7 +413,8 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
                         # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
                         # the testing page (?test) the same way, full screen on the first tap, an MP4
-                        # still being copied, a picture still being written, recordings with their
+                        # still being copied, a picture still being written, a recording with an empty
+                        # sound track (plays, silence put in), recordings with their
                         # own sound streamed live (MKV/Opus, TS/MP3): in sync, -10 s while it is
                         # recorded, a reload joins it near its end (MP3), then seeks with the
                         # finished sound; a missing file's list (one tap plays one), a page loaded

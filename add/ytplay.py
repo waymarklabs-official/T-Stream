@@ -26,6 +26,7 @@ ROOT/test/ through the same conversion, into site/media/yt/_test/.
 import bisect
 import json
 import os
+import queue
 import re
 import secrets
 import shutil
@@ -64,6 +65,7 @@ IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".ts", ".m2ts", ".mts", ".avi", ".flv", ".mpg", ".mpeg",
               ".3gp", ".ogv", ".wmv")  # the testing page's choice when no file is named
 WRITING_SECONDS = float(os.environ.get("TSTREAM_TEST_SETTLE") or 10)  # a test file changed this recently is still being written
+QUIET_SECONDS = 2.0               # a recording's sound track this long without sound: silence instead, up to the picture
 
 
 class RWLock:
@@ -665,6 +667,8 @@ class Build:
         self.yt_id = vid
         self.t0 = time.time()
         self.t_ready = None
+        self.picture_end = None          # the converted picture's length, once it is complete
+        self.picture_done = threading.Event()
 
     def status(self):
         s = {"state": self.state, "pct": self.pct, "title": self.title}
@@ -726,6 +730,7 @@ class Build:
         except Exception as e:
             error = e
         finally:
+            self.picture_done.set()  # (nothing waits for a picture that will not come)
             self._kill()
             shutil.rmtree(self.work, ignore_errors=True)
             if error is not None:
@@ -873,6 +878,8 @@ class Build:
                 err = errf.read().decode("utf-8", "replace").strip()
                 e = RuntimeError("Converting failed: %s" % ((err if ff.returncode and err else str(e))[-300:]))
             self._fail(e)
+        self.picture_end = track["duration"] if track else None
+        self.picture_done.set()
         ff.wait()
         if feeder is not None:
             feeder.join()
@@ -1376,6 +1383,9 @@ class TestBuild(Build):
         self.live = None       # ... its places to start from (LiveSound)
         self.live_done = False
         self.level = None      # how loud that sound is: {"max", "mean"} dB over its last 3 s
+        self.nosound = False   # a file still being written without a sound track: silence as it grows
+        self.filled = 0.0      # seconds of silence put in where its sound track had no sound
+        self.quiet = False     # ... and it has none now: how far the recording has got is not known
         self.wait_reason = ""  # why a file still being written can't play yet
 
     def status(self):
@@ -1391,7 +1401,8 @@ class TestBuild(Build):
             recorded = round(self.live.end, 2)
         s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
                  writing=self.writing, size=size, live=bool(self.live_path) and not self.live_done,
-                 recorded=recorded, level=self.level, auto=self.auto,
+                 recorded=recorded, level=self.level, auto=self.auto, nosound=self.nosound,
+                 filled=round(self.filled, 1), quiet=self.quiet,
                  stamp=self.stamp, wait=self.wait_reason if self.state == "waiting" else "",
                  channel=self.channel, thumb=self.thumb_url, source=self.source,
                  duration=max(self.duration or 0, tr["duration"] if tr and self.writing else 0) or self.duration,
@@ -1476,6 +1487,7 @@ class TestBuild(Build):
                 return RuntimeError("Copying %s failed: %s" % (self.file, cerr.read().decode("utf-8", "replace")[-300:]))
 
             if self.writing and not self.sound_path:  # its own sound, live: it is not all there yet
+                self.nosound = audio_stream(info) is None
                 sound = lambda: self._live_sound(dest, copier)
             else:
                 sound = lambda: self._sound_file(self.sound_path or self.path)
@@ -1486,10 +1498,11 @@ class TestBuild(Build):
     def _wait_readable(self):
         """For a file still being written: its streams, once they can be read
         while it grows (then it is followed as it grows, its own sound
-        streamed live, see _live_sound), or None once it is complete. An MP4
-        has its index at the end until it is complete, and a picture without
-        any sound needs its length for the silence: those are waited for and
-        then converted like a finished file."""
+        streamed live, see _live_sound; silence for a picture without a sound
+        track), or None once it is complete. An MP4 has its index at the end
+        until it is complete: that is waited for, then converted like a
+        finished file."""
+        alone = None  # when the picture was first readable without a sound track
         while still_written(self.path):
             if self.cancelled:
                 raise RuntimeError("cancelled")
@@ -1501,8 +1514,11 @@ class TestBuild(Build):
                     info = self.app.prep.probe(self.path)
                     if video_stream(info) and (self.sound_path or audio_stream(info)):
                         return info
-                    if video_stream(info):
-                        self.wait_reason = "it has no sound, and the silence needs its length"
+                    if video_stream(info):  # a sound track may still show up a moment later
+                        alone = alone or time.time()
+                        self.wait_reason = "no sound track in it so far (then silence instead)"
+                        if time.time() - alone >= 1:  # (two looks)
+                            return info
                 except RuntimeError:
                     pass
             self.state = "waiting"
@@ -1514,44 +1530,132 @@ class TestBuild(Build):
         (Opus in Ogg, else MP3) into one file that the toy plays as an endless
         stream (yt/api/test/live/..., see live_chunks) while the picture
         converts. Once the file is complete, that file is the sound in the
-        manifest: a page opened then can seek in it."""
+        manifest: a page opened then can seek in it.
+
+        The sound is the toy's clock, so it keeps up with the picture even
+        where the recording has no sound: no sound track at all, a track
+        with nothing in it, or sound that stops. One ffmpeg decodes the
+        recording's sound as it comes, another encodes what _pump_sound hands
+        it: that sound, or silence up to the converted picture."""
         prep = self.app.prep
         cfg = self.app.config()
         name = "opus" if "opus" in self.audio_ok else "mp3"
+        rate = 48000 if name == "opus" else 44100
         ext, mime = (".opus", AUDIO["opus"]["mime"]) if name == "opus" else (".mp3", "audio/mpeg")
         path = os.path.join(self.out, self.stamp, "audio" + ext)
         os.makedirs(os.path.dirname(path), exist_ok=True)
         open(path, "wb").close()
-        codec = (["-ar", "48000", "-c:a", "libopus", "-b:a", cfg["opusBitrate"], "-f", "ogg",
-                  "-page_duration", "200000"] if name == "opus"
-                 else ["-ar", "44100", "-c:a", "libmp3lame", "-b:a", cfg["mp3Bitrate"], "-f", "mp3"])
-        errf = tempfile.TemporaryFile()
+        # A constant bitrate (MP3's already is): silence in Opus's usual
+        # variable bitrate is a few hundred bytes a second, and a browser's
+        # audio player waits for far more than that before it starts.
+        codec = (["-c:a", "libopus", "-b:a", cfg["opusBitrate"], "-vbr", "off", "-f", "ogg", "-page_duration", "200000"]
+                 if name == "opus" else ["-c:a", "libmp3lame", "-b:a", cfg["mp3Bitrate"], "-f", "mp3"])
+        pcm = ["-f", "s16le", "-ar", str(rate), "-ac", "2"]  # between the two: 16-bit stereo
+        errf, derrf = tempfile.TemporaryFile(), tempfile.TemporaryFile()
+        dec = None
         try:
-            # first_pts=0: the sound starts at 0 like the picture (silence
-            # first if the sound starts late), and gaps are filled
-            ff = self._spawn(prep.FF_HEAD + ["-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
-                                             "-af", "aresample=async=1:first_pts=0", "-ac", "2"] + codec
-                             + ["-flush_packets", "1"] + prep.NO_META + [path],
-                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errf)
+            enc = self._spawn(prep.FF_HEAD + pcm + ["-i", "pipe:0"] + codec + ["-flush_packets", "1"]
+                              + prep.NO_META + [path], stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errf)
+            if not self.nosound:
+                # first_pts=0: the sound starts at 0 like the picture (silence
+                # first if the sound starts late), and gaps are filled
+                dec = self._spawn(prep.FF_HEAD + ["-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
+                                                  "-af", "aresample=async=1:first_pts=0"] + pcm
+                                  + ["-flush_packets", "1", "pipe:1"],
+                                  stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=derrf)
+                threading.Thread(target=self._feed, args=(src, dl, dec, 0), daemon=True).start()
             self.live = LiveSound(path, name)
             self.live_mime, self.live_path = mime, path
             threading.Thread(target=self._level_worker, daemon=True).start()
             self.audio = {"format": name, "src": "../../../yt/api/test/live/%s%s" % (self.stamp, ext), "mime": mime,
                           "duration": self.duration, "live": True}
             self._publish(growing=True)
-            feeder = threading.Thread(target=self._feed, args=(src, dl, ff, 0), daemon=True)
-            feeder.start()
-            ff.wait()
-            feeder.join()
+            try:
+                self._pump_sound(dec, enc, rate)
+            except (BrokenPipeError, OSError):  # the encoder stopped: its words below
+                pass
+            try:
+                enc.stdin.close()
+            except OSError:
+                pass
+            enc.wait()
+            if dec is not None:
+                dec.wait()
         finally:
             self.live_done = True
         if self.cancelled:
             return
-        if ff.returncode != 0:
+        if dec is not None and dec.returncode != 0:  # (silence took its place)
+            derrf.seek(0)
+            self.app.log("test: the sound track of %s: %s" % (self.file, derrf.read().decode("utf-8", "replace")[-300:]))
+        if enc.returncode != 0:
             errf.seek(0)
             raise RuntimeError("Converting the sound failed: %s" % errf.read().decode("utf-8", "replace")[-300:])
         self.audio = {"format": name, "src": "%s/audio%s" % (self.stamp, ext), "mime": mime,
                       "duration": prep.source_duration(prep.probe(path), path) or self.duration}
+
+    def _pump_sound(self, dec, enc, rate):
+        """Hands the encoder the recording's sound as `dec` decodes it, and
+        silence up to the converted picture once that sound has been quiet
+        for QUIET_SECONDS (or there is none: dec None, or it has ended).
+        Sound that comes later for a time already filled is left out, so it
+        stays in step with the picture. Ends once the picture is complete and
+        the sound is as long."""
+        got = queue.Queue()
+        if dec is not None:
+            def read():
+                try:
+                    while True:
+                        b = os.read(dec.stdout.fileno(), 1 << 16)
+                        if not b:
+                            break
+                        got.put(b)
+                except OSError:
+                    pass
+                got.put(None)
+            threading.Thread(target=read, daemon=True).start()
+        out = heard = 0        # sample frames written; ... the recording's sound has given (its time from 0)
+        rest = b""
+        quiet_since = time.time()
+        ended = dec is None    # all of the recording's sound has been decoded
+        zeros = bytes(4 * rate // 5)  # 0.2 s of silence
+
+        def silence(upto):
+            nonlocal out
+            while out < upto and not self.cancelled:
+                n = min(upto - out, len(zeros) // 4)
+                enc.stdin.write(zeros[:4 * n])
+                out += n
+                self.filled += n / rate
+
+        while not self.cancelled and self.first_error is None:
+            b = None
+            if ended:
+                self.picture_done.wait(0.2)
+            else:
+                try:
+                    b = got.get(timeout=0.2)
+                except queue.Empty:
+                    pass
+                else:
+                    ended = b is None
+            if b:
+                b, n = rest + b, (len(rest) + len(b)) // 4
+                rest = b[4 * n:]
+                if heard + n > out:
+                    enc.stdin.write(b[4 * (out - heard):4 * n])
+                    out = heard + n
+                heard += n
+                quiet_since = time.time()
+                self.quiet = False
+                continue
+            if ended and self.picture_done.is_set():
+                silence(int(round((self.picture_end or 0) * rate)))
+                return
+            if ended or time.time() - quiet_since >= QUIET_SECONDS:
+                self.quiet = True
+                tr = self.track
+                silence(int((tr["duration"] if tr else 0) * rate))
 
     def live_chunks(self, k=0):
         """The live sound as it is encoded, from place k (0: the start; see

@@ -464,7 +464,7 @@
   // How fast the picture converts compared with how fast the recording
   // grows, over the last 30 s (below 1: the toy falls further behind).
   function convRate(item, s) {
-    if (!s.writing || s.recorded == null) return null;
+    if (!s.writing || s.recorded == null || s.nosound || s.quiet) return null; // (silence keeps up with the picture)
     var now = Date.now(), h = item.rateHist = (item.rateHist || []).filter(function (x) { return now - x[0] < 30000; });
     h.push([now, s.converted || 0, s.recorded]);
     var dr = s.recorded - h[0][2];
@@ -543,17 +543,25 @@
         (t.sound ? 'from ' + t.sound : t.live ? 'its own, streamed live' : 'its own'));
     }
     if (t.writing && t.recorded != null && !t.finished) {
-      var at = player ? player.currentTime : 0;
-      out.push('live     recorded ' + t.recorded.toFixed(1) + ' s, converted ' + conv.toFixed(1) + ' s, playing ' +
-        at.toFixed(1) + ' s: ' + Math.max(0, t.recorded - at).toFixed(1) + ' s behind the recording');
+      // (with no sound coming, how far the recording has got is not known: the picture then)
+      var at = player ? player.currentTime : 0, rec = t.nosound || t.quiet ? null : t.recorded;
+      out.push('live     ' + (rec != null ? 'recorded ' + rec.toFixed(1) + ' s, ' : '') + 'converted ' +
+        conv.toFixed(1) + ' s, playing ' + at.toFixed(1) + ' s: ' + Math.max(0, (rec != null ? rec : conv) - at)
+        .toFixed(1) + ' s behind the ' + (rec != null ? 'recording' : 'converted picture'));
       if (t.rate != null) {
         out.push('         converting at ' + t.rate.toFixed(2) + 'x the speed it is recorded' + (t.rate < 0.97
           ? ': TOO SLOW, the toy falls behind (record smaller or at a lower frame rate)' : ''));
       }
     }
-    if (t.level) {
+    if (t.writing && t.nosound) {
+      out.push('level    the recording has no sound track: silence instead (the sound is the clock)');
+    } else if (t.level) {
       out.push('level    its sound: max ' + t.level.max.toFixed(0) + ' dB, mean ' + t.level.mean.toFixed(0) +
         ' dB over the last 3 s' + (t.level.max < -60 ? ': SILENT (the recording has no sound in it)' : ''));
+    }
+    if (t.writing && !t.nosound && t.filled >= 1) {
+      out.push('         ' + t.filled.toFixed(0) + ' s of silence put in where its sound track had no sound' +
+        (t.quiet ? ' (none now)' : ''));
     }
     if (t.auto) out.push('         (started by the Pi when the file arrived)');
     return out;

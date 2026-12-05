@@ -377,14 +377,18 @@
   }
 
   // ----------------------------------------------------- testing page ---
-  // The toy page with ?test plays ROOT/test/video.mp4 on the Pi (or
-  // ?test=<file there>) through the same convert-while-playing path as a
-  // YouTube video. Also: title=..., yt=<YouTube video or link> (its title
+  // The toy page with ?test plays the newest video in ROOT/test/ on the Pi
+  // (or ?test=<file there>) through the same convert-while-playing path as
+  // a YouTube video. Also: title=..., yt=<YouTube video or link> (its title
   // and picture), thumb=<picture file there, or a YouTube video>,
   // audio=<sound file there>, speed=<KB/s the picture arrives at, like a
-  // download>, backend=mpeg1, debug=0.
+  // download>, restart=1, backend=mpeg1, debug=0.
+  // The Pi starts converting a video as soon as it arrives in that folder:
+  // the page joins that conversion (a reload too) rather than starting
+  // over, and plain ?test waits for a video and moves on to the next one.
   function startTest() {
-    var file = params.test || ''; // none: the Pi takes the video written last
+    var file = params.test || ''; // none: the Pi takes the video that arrived last
+    var watch = !file; // ... and the page moves on to a newer one when it arrives
     var item = { id: 'yt-test', test: true, title: params.title || file || 'Testing page', duration: 0, thumb: '',
                  manifest: null };
     showPlayerScreen(item);
@@ -398,8 +402,11 @@
       if (!alive()) return;
       misses = 0;
       if (stamp === null) stamp = s.stamp;
-      // the test page open on two screens: each start replaces the other's test
-      if (s.stamp && s.stamp !== stamp) return prepFailed('Another test was started (on another screen?). Reload to start this one again.');
+      if (s.stamp && s.stamp !== stamp) {
+        if (watch && s.state !== 'none') return startTest(); // a newer video arrived: join it
+        return prepFailed('Another test was started (on another screen?). Reload to start this one again.');
+      }
+      s.rate = convRate(item, s);
       item.testStatus = s;
       if (s.title && s.title !== item.title) {
         item.title = s.title;
@@ -424,7 +431,8 @@
         item.manifest = s.manifest;
         createPlayer(item);
       }
-      if (!s.finished) yt.prepTimer = setTimeout(poll, player ? 2000 : 500); // the numbers in the debug box
+      // (the numbers in the debug box; plain ?test also looks out for the next video)
+      if (!s.finished || watch) yt.prepTimer = setTimeout(poll, player ? 2000 : 500);
     }
     function poll() {
       if (alive()) ytApi('GET', 'yt/api/test').then(follow, function (err) {
@@ -433,17 +441,34 @@
         prepFailed(err.message);
       });
     }
-    ytKind.then(function (kind) {
+    function post(kind) {
       if (!alive()) return;
       ytApi('POST', 'yt/api/test', {
         file: file, sound: params.audio || '', kind: kind, audio: ytAudio(), speed: +params.speed || 0,
-        title: params.title || '', yt: params.yt || '', thumb: params.thumb || ''
+        title: params.title || '', yt: params.yt || '', thumb: params.thumb || '', restart: params.restart === '1'
       }).then(follow, function (err) {
         if (!alive()) return;
+        var files = err.data && err.data.files;
+        if (watch && err.data && err.data.novideo) { // the folder is there, with no video yet
+          showPrep(0, 'Waiting for a video in the test folder: it starts by itself as soon as one arrives.');
+          yt.prepTimer = setTimeout(function () { post(kind); }, 2000);
+          return;
+        }
         prepFailed(err.message);
-        if (err.data && err.data.files) showTestFiles(err.data.files);
+        if (files) showTestFiles(files);
       });
-    });
+    }
+    ytKind.then(post);
+  }
+
+  // How fast the picture converts compared with how fast the recording
+  // grows, over the last 30 s (below 1: the toy falls further behind).
+  function convRate(item, s) {
+    if (!s.writing || s.recorded == null) return null;
+    var now = Date.now(), h = item.rateHist = (item.rateHist || []).filter(function (x) { return now - x[0] < 30000; });
+    h.push([now, s.converted || 0, s.recorded]);
+    var dr = s.recorded - h[0][2];
+    return dr > 5 ? ((s.converted || 0) - h[0][1]) / dr : null;
   }
 
   // The test file isn't there: the videos that are, to tap one (typing a
@@ -462,7 +487,7 @@
   function testUrl(name) {
     var q = ['test=' + encodeURIComponent(name)];
     for (var k in params) if (k !== 'test') q.push(encodeURIComponent(k) + '=' + encodeURIComponent(params[k]));
-    return location.pathname + '?' + q.join('&') + '#/test';
+    return location.pathname + '?' + q.join('&');
   }
 
   // A browser that reloads the page by itself (a crash, a kid browser's own
@@ -515,8 +540,22 @@
     }
     if (t.writing) {
       out.push('writing  ' + mb + '; plays while it is written, sound ' +
-        (t.sound ? 'from ' + t.sound : t.live ? 'its own, streamed live (no skipping until it is complete)' : 'its own'));
+        (t.sound ? 'from ' + t.sound : t.live ? 'its own, streamed live' : 'its own'));
     }
+    if (t.writing && t.recorded != null && !t.finished) {
+      var at = player ? player.currentTime : 0;
+      out.push('live     recorded ' + t.recorded.toFixed(1) + ' s, converted ' + conv.toFixed(1) + ' s, playing ' +
+        at.toFixed(1) + ' s: ' + Math.max(0, t.recorded - at).toFixed(1) + ' s behind the recording');
+      if (t.rate != null) {
+        out.push('         converting at ' + t.rate.toFixed(2) + 'x the speed it is recorded' + (t.rate < 0.97
+          ? ': TOO SLOW, the toy falls behind (record smaller or at a lower frame rate)' : ''));
+      }
+    }
+    if (t.level) {
+      out.push('level    its sound: max ' + t.level.max.toFixed(0) + ' dB, mean ' + t.level.mean.toFixed(0) +
+        ' dB over the last 3 s' + (t.level.max < -60 ? ': SILENT (the recording has no sound in it)' : ''));
+    }
+    if (t.auto) out.push('         (started by the Pi when the file arrived)');
     return out;
   }
 
@@ -582,7 +621,8 @@
   }
 
   function route() {
-    if (testMode && location.hash === '#/test') {
+    // the testing page has no address of its own (see the start below)
+    if (testMode && (location.hash === '' || location.hash === '#' || location.hash === '#/test')) {
       if (!current || current.id !== 'yt-test') {
         if (testLoads.length >= 4) waitForTapToTest();
         else startTest();
@@ -725,6 +765,8 @@
     player = p;
     var pos = item.test ? 0 : store.get('pos.' + item.id, 0);
     var start = pos > 10 && pos < item.duration - 30 ? pos : 0;
+    // a recording still being written: from just behind where it has got to
+    if (item.test && item.testStatus && item.testStatus.writing) start = Infinity;
     p.load(item.manifest, start).then(function () {
       // not if the screen went off or Home was pressed while loading
       if (player === p && !document.hidden) p.play();
@@ -781,7 +823,12 @@
     var lines = !s ? [] : [
       'backend  ' + s.backend + '  (' + s.detail + ')',
       'codec    ' + s.codec,
-      'audio    ' + s.audio + (s.live ? '  (live stream)' : ''),
+      'audio    ' + s.audio +
+        (s.live ? '  (live stream' + (s.audioBase ? ' from ' + s.audioBase.toFixed(1) + ' s' : '') + ')' : ''),
+      'sound    ' + (s.audioEl.paused ? 'paused' : 'playing') + ', ready ' + s.audioEl.ready + ', network ' +
+        s.audioEl.net + ', volume ' + s.audioEl.volume.toFixed(2) + (s.audioEl.muted ? ' MUTED' : '') +
+        (s.audioEl.error ? ' ERROR ' + s.audioEl.error : '') + ', loaded to ' + s.audioEl.bufferedTo.toFixed(1) +
+        ' s, clock steps ' + s.clockStepMs.toFixed(0) + ' ms',
       'state    ' + s.state + '   clock ' + s.clock.toFixed(3) + '   audio ' + s.audioTime.toFixed(3),
       'drift    ' + s.driftMs.toFixed(0) + ' ms   behind ' + s.behindMs.toFixed(0) + ' ms   draw late ' +
         s.lastLateMs.toFixed(0) + ' ms (max ' + s.maxLateMs.toFixed(0) + ')',
@@ -797,7 +844,8 @@
     if (s && s.growing) {
       lines.push('growing  ' + s.availableEnd.toFixed(1) + ' s playable' +
         (player && player.edgeWait ? ', waiting at the edge until ' + player.edgeNeed() + ' s ahead are ready' : '') +
-        (player && player.edgeWaits ? '   (waited ' + player.edgeWaits + 'x)' : ''));
+        (player && player.edgeWaits ? '   (waited ' + player.edgeWaits + 'x)' : '') +
+        (s.liveSkips ? '   (skipped forward ' + s.liveSkips + 'x to catch up)' : ''));
     }
     if (current && current.testStatus) lines = lines.concat(testLines(current.testStatus));
     $('debugtext').textContent = lines.join('\n');
@@ -810,7 +858,6 @@
   }
 
   function seekTo(t) {
-    if (!player.canSeek()) return toast('No skipping while it is still being written');
     player.seek(t);
   }
 
@@ -927,7 +974,11 @@
 
   if (testMode) {
     countTestLoad();
-    location.replace('#/test');
+    // Never change the address on load: a kid browser that checks every
+    // address against its allowed sites loads the page again for each
+    // change, even to #..., and that load changed it again: about 8 loads
+    // a second, the screen flashing, the test never playing.
+    route();
     // A page can't go full screen (or always start sound) by itself: the
     // first tap or key does.
     var firstTap = function () {

@@ -23,11 +23,13 @@ The testing page (the toy page with ?test, see TestBuild) puts a file from
 ROOT/test/ through the same conversion, into site/media/yt/_test/.
 """
 
+import bisect
 import json
 import os
 import re
 import secrets
 import shutil
+import stat
 import struct
 import subprocess
 import sys
@@ -46,7 +48,8 @@ SEARCH_MINUTES = 30
 LIST_MAX = 48                     # videos per feed or search
 CACHE_BYTES = int(os.environ.get("TSTREAM_YT_CACHE_BYTES") or 3 * 10 ** 9)  # kept for replay
 THUMBS_MAX = 3000
-READY_SEGMENTS = 2                # 8 s converted ahead before the toy starts
+READY_SEGMENTS = 2                # 8 s converted ahead before the toy starts (4 s for a recording)
+LIVE_SEGMENT_SECONDS = 2.0        # a recording followed as it is written: shorter segments, less delay
 MAX_SECONDS = 4 * 3600
 KINDS = ("h264", "mpeg1")
 AUDIO = {  # what the toy can play -> how YouTube's sound is kept (no re-encoding)
@@ -126,6 +129,10 @@ class YouTube:
         self.lists = {}   # url -> (time, items)
         self.build = None
         self._drop_unfinished()
+        self.toy_path = os.path.join(app.state, "test-toy.json")
+        self.test_toy = self.app_read(self.toy_path, {})  # the formats the toy asked for last, see watch_tests
+        self.test_seen = {}    # the test folder's videos: name -> what the watcher knows
+        self.test_newest = None
 
     def app_read(self, path, default):
         try:
@@ -402,12 +409,15 @@ class YouTube:
                             "toy (Add videos page, On the toy).")
 
     # ------------------------------------------------------------ testing ---
-    def test(self, name, sound, kind, audio_ok, speed=0, title="", yt_id=None, thumb_file=None, thumb_id=None):
+    def test(self, name, sound, kind, audio_ok, speed=0, title="", yt_id=None, thumb_file=None, thumb_id=None,
+             restart=False):
         """The testing page: converts ROOT/test/<name> exactly like a tapped
         YouTube video (it takes the one conversion slot) and returns its
         status. sound: another file there to use as the sound; speed: KB/s to
         feed the picture at, like a download (0: all of it at once); yt_id: a
-        YouTube video whose title and picture to show."""
+        YouTube video whose title and picture to show. The same test asked
+        for again (a reload, or the watcher started it already) is joined,
+        not started over, unless restart."""
         if kind not in KINDS:
             raise self.Http(400, "bad kind")
         audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
@@ -421,15 +431,126 @@ class YouTube:
             speed = float(speed or 0)
         except (TypeError, ValueError):
             raise self.Http(400, "speed is KB per second, e.g. 300")
-        b = TestBuild(self, kind, audio_ok, path, sound_path, max(0.0, speed), clean_query(title), yt_id,
-                      thumb_file, thumb_id)
+        self._remember_toy(kind, audio_ok)
+        return self._start_test(path, kind, audio_ok, (sound_path, max(0.0, speed), clean_query(title), yt_id,
+                                                       thumb_file, thumb_id), join=not restart)
+
+    def _start_test(self, path, kind, audio_ok, ask, join=True, auto=False):
+        b = TestBuild(self, kind, audio_ok, path, *ask, auto=auto)
         with self.lock:
             old = self.build
-            if old and old.state not in ("done", "failed"):
-                old.cancel()
-            self.build = b
-        b.start()
+            if join and isinstance(old, TestBuild) and old.joinable(path, kind, audio_ok, ask):
+                b = old
+            else:
+                if old and old.state not in ("done", "failed"):
+                    old.cancel()
+                self.build = b
+                b.start()
         return b.status()
+
+    def _remember_toy(self, kind, audio_ok):
+        toy = {"kind": kind, "audio": audio_ok}
+        if toy != self.test_toy:
+            self.test_toy = toy
+            try:
+                tmp = "%s.%d.tmp" % (self.toy_path, os.getpid())
+                with open(tmp, "w") as f:
+                    json.dump(toy, f)
+                os.replace(tmp, self.toy_path)
+            except OSError:
+                pass
+
+    def watch_tests(self):
+        """Every second (addserver runs this): a video that arrives in the
+        test folder starts converting at once, before any page asks for it
+        (the page then joins it), and only the newest video stays there:
+        older ones are deleted, so an older file is never converted again.
+        config.json "testFolder": "autoStart", "keepNewest" turn these off.
+        Files that were there when the Pi started don't start by themselves."""
+        first = True
+        while True:
+            try:
+                self._watch_tests(first)
+                first = False
+            except Exception as e:
+                self.app.log("test folder: %s" % e)
+            time.sleep(1)
+
+    def _watch_tests(self, first):
+        opts = self.app.config().get("testFolder") or {}
+        auto, keep = opts.get("autoStart", True) is not False, opts.get("keepNewest", True) is not False
+        try:
+            names = os.listdir(self.test_dir)
+        except OSError:
+            return
+        now, seen = time.time(), {}
+        for n in names:
+            if n.startswith(".") or os.path.splitext(n)[1].lower() not in VIDEO_EXTS or not TEST_NAME.match(n):
+                continue
+            try:
+                st = os.stat(os.path.join(self.test_dir, n))
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            ident, old = (st.st_dev, st.st_ino), self.test_seen.get(n)
+            if old and old["ident"] == ident and st.st_size >= old["size"]:
+                seen[n] = dict(old, size=st.st_size)
+            else:  # new, or copied over (another file, or the same one written again from the start)
+                seen[n] = {"ident": ident, "size": st.st_size, "at": st.st_mtime if first else now,
+                           "new": not first, "what": None}
+        self.test_seen = seen
+        order = sorted(seen, key=lambda n: seen[n]["at"], reverse=True)  # the last to arrive first
+        newest = None
+        for n in order:
+            e = seen[n]
+            if e["what"] is None:
+                e["what"] = self._test_what(os.path.join(self.test_dir, n))
+            if e["what"] != "sound":  # a picture, or not readable yet (it may be arriving)
+                newest = n
+                break
+        self.test_newest = newest if auto or keep else None
+        if newest is None:
+            return
+        e, path = seen[newest], os.path.join(self.test_dir, newest)
+        with self.lock:
+            b = self.build
+        if keep and e["what"] == "video":  # (only once the newest is surely a video)
+            using = b.sound_path if isinstance(b, TestBuild) and b.state not in ("done", "failed") else None
+            for n in order:
+                p = os.path.join(self.test_dir, n)
+                if n == newest or seen[n]["at"] > e["at"] or p == using:
+                    continue
+                if seen[n]["what"] is None:
+                    seen[n]["what"] = self._test_what(p)
+                if seen[n]["what"] == "sound":
+                    continue  # (a sound for audio=)
+                try:
+                    os.remove(p)
+                    self.app.log("test folder: removed %s (%s is newer)" % (n, newest))
+                except OSError as err:
+                    self.app.log("test folder: could not remove %s: %s" % (n, err))
+                seen.pop(n, None)
+        if e["new"] and not e.get("started") and e["what"] == "video":  # (a sound arriving doesn't stop a test)
+            e["started"] = True
+            if not auto or isinstance(b, TestBuild) and b.same_file(path) and b.state != "failed":
+                return  # (or a page asked for it first)
+            toy = self.test_toy
+            kind = toy.get("kind") if toy.get("kind") in KINDS else "h264"
+            audio_ok = [a for a in toy.get("audio") or [] if a in AUDIO_NAMES] or ["opus", "mp3"]
+            self.app.log("test folder: %s arrived, converting it" % newest)
+            self._start_test(path, kind, audio_ok, (None, 0.0, "", None, None, None), auto=True)
+
+    def _test_what(self, path):
+        """"video", "sound" (no picture: a sound for audio=), or None: can't
+        tell yet (being written, too little of it)."""
+        try:
+            info = self.app.prep.probe(path)
+        except Exception:
+            return None
+        if video_stream(info):
+            return "video"
+        return None if still_written(path) else "sound"
 
     def test_live(self, stamp):
         """The test whose live sound (see TestBuild._live_sound) is <stamp>."""
@@ -476,6 +597,9 @@ class YouTube:
         """?test without a name: the video copied or recorded last (one that
         can't be read yet counts: it may be still arriving; sound alone,
         like a .webm of music, doesn't)."""
+        w = self.test_newest
+        if w and w != sound and os.path.isfile(os.path.join(self.test_dir, w)):
+            return os.path.join(self.test_dir, w)  # the one that arrived last
         for n in [n for n in self._test_videos() if n != sound][:10]:
             path = os.path.join(self.test_dir, n)
             try:
@@ -487,7 +611,7 @@ class YouTube:
         there = self._test_listing()
         raise self.Http(404, "There is no video in %s on the Pi yet. %s" % (
             self.test_dir, "It has: %s." % ", ".join(sorted(there)[:30]) if there else "It is empty."),
-                        files=self._test_videos())
+                        files=self._test_videos(), novideo=True)
 
     def oembed(self, vid):
         """A YouTube video's title and channel, quickly (no yt-dlp)."""
@@ -723,7 +847,8 @@ class Build:
         if dl is not None:
             feeder = threading.Thread(target=self._feed, args=(vpath, dl, ff, expected), daemon=True)
             feeder.start()
-        total_segments = max(1, int(self.duration // float(cfg["segmentSeconds"])))
+        seg_seconds = self._segment_seconds(cfg)
+        total_segments = max(1, int(self.duration // seg_seconds))
 
         def segment_done(track):
             track["dir"] = "%s/%s" % (self.stamp, self.kind)
@@ -734,7 +859,7 @@ class Build:
 
         track = None
         try:
-            track = prep.cvs.packetize(ff.stdout, vdir, self.kind, fps, float(cfg["segmentSeconds"]),
+            track = prep.cvs.packetize(ff.stdout, vdir, self.kind, fps, seg_seconds,
                                        log=self.app.log, fmt="matroska", on_segment=segment_done)
         except Exception as e:
             if dl is not None and dl.poll() is not None and dl.returncode != 0:  # the download failed first
@@ -766,6 +891,9 @@ class Build:
         track["dir"] = "%s/%s" % (self.stamp, self.kind)
         self.track = track
         self._publish(growing=False)
+
+    def _segment_seconds(self, cfg):
+        return float(cfg["segmentSeconds"])
 
     def _feed(self, path, dl, ff, expected):
         """Hands ffmpeg the picture as it downloads (yt-dlp writes it in order)."""
@@ -940,6 +1068,16 @@ def still_written(path):
         return False
 
 
+def file_ident(path):
+    """Which file this is: another one copied in under the same name is
+    another file."""
+    try:
+        st = os.stat(path)
+        return st.st_dev, st.st_ino
+    except OSError:
+        return None
+
+
 def video_stream(info):
     return next((st for st in info.get("streams", []) if st.get("codec_type") == "video"
                  and not (st.get("disposition") or {}).get("attached_pic")), None)
@@ -991,6 +1129,221 @@ def describe(name, info):
     return "%s: %s" % (name, ", ".join(parts) or "nothing playable")
 
 
+def _crc_table():
+    out = []
+    for i in range(256):
+        r = i << 24
+        for _ in range(8):
+            r = ((r << 1) ^ 0x04C11DB7) if r & 0x80000000 else r << 1
+        out.append(r & 0xFFFFFFFF)
+    return out
+
+
+OGG_CRC = _crc_table()
+
+
+def ogg_page(page, granule_shift=0, seq_shift=0, preskip=None):
+    """An Ogg page with its granule position and page number moved back
+    (and the Opus pre-skip changed, in the OpusHead page), checksum redone."""
+    p = bytearray(page)
+    g = struct.unpack_from("<q", p, 6)[0]
+    if g != -1:  # -1: no packet ends on this page
+        struct.pack_into("<q", p, 6, g - granule_shift)
+    struct.pack_into("<I", p, 18, struct.unpack_from("<I", p, 18)[0] - seq_shift)
+    if preskip is not None:
+        struct.pack_into("<H", p, 27 + p[26] + 10, preskip)
+    struct.pack_into("<I", p, 22, 0)
+    crc = 0
+    for b in p:
+        crc = ((crc << 8) & 0xFFFFFFFF) ^ OGG_CRC[(crc >> 24) ^ b]
+    struct.pack_into("<I", p, 22, crc)
+    return bytes(p)
+
+
+def mp3_frame(h):
+    """(bytes, samples, sample rate) of the MPEG audio layer III frame with
+    this 4-byte header, or None."""
+    if len(h) < 4 or h[0] != 0xFF or h[1] & 0xE0 != 0xE0:
+        return None
+    ver, layer, bi, si, pad = (h[1] >> 3) & 3, (h[1] >> 1) & 3, h[2] >> 4, (h[2] >> 2) & 3, (h[2] >> 1) & 1
+    if ver == 1 or layer != 1 or bi in (0, 15) or si == 3:
+        return None
+    if ver == 3:  # MPEG-1
+        rate = (44100, 48000, 32000)[si]
+        return 144000 * (0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320)[bi] // rate + pad, 1152, rate
+    rate = (22050, 24000, 16000)[si] // (2 if ver == 0 else 1)
+    return 72000 * (0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160)[bi] // rate + pad, 576, rate
+
+
+class LiveSound:
+    """The sound of a file still being written, as ffmpeg encodes it into one
+    growing file (Opus in Ogg, or MP3), and the places in it where a stream
+    can start: every Ogg page (0.2 s), every 8th MP3 frame (0.2 s). A
+    stream from one of them (chunks) starts at 0 like any sound file, so
+    the toy can start near where the recording has got to, or skip, while
+    it is still being written; it is told where that place is in the
+    video (at)."""
+
+    def __init__(self, path, fmt):
+        self.path, self.fmt = path, fmt
+        self.lock = threading.Lock()
+        self.pos = 0              # bytes indexed so far (whole pages or frames)
+        self.cuts = [(0.0, 0, 0, 0)]  # (seconds, byte offset, granule before, page number); 0: the whole file
+        self.end = 0.0            # seconds encoded so far
+        self.broken = False       # not what was expected: only the whole file then
+        self.heads = []           # Ogg: the header pages (OpusHead, OpusTags)
+        self.head = None          # ... as a stream from a later place starts: no pre-skip
+        self.preskip = 0
+        self.granule = 0          # Ogg: where the last page ends
+        self.audio0 = None        # MP3: where the first frame of sound is (after the ID3 tag and Info frame)
+        self.rate, self.spf, self.delay, self.frames = 44100, 1152, 576 + 529, 0
+
+    def update(self):
+        """Indexes what has been written since the last call."""
+        with self.lock:
+            if self.broken:
+                return
+            try:
+                with open(self.path, "rb") as f:
+                    f.seek(self.pos)
+                    data = f.read(64 << 20)
+            except OSError:
+                return
+            used = self._ogg(data) if self.fmt == "opus" else self._mp3(data)
+            self.pos += used
+
+    def _ogg(self, data):
+        i = 0
+        while len(data) - i >= 27:
+            if data[i:i + 4] != b"OggS":
+                self.broken = True
+                break
+            n = data[i + 26]
+            if len(data) - i < 27 + n:
+                break
+            size = 27 + n + sum(data[i + 27:i + 27 + n])
+            if len(data) - i < size:
+                break
+            page = data[i:i + size]
+            g = struct.unpack_from("<q", page, 6)[0]
+            if self.head is None and g == 0:  # OpusHead, OpusTags
+                if not self.heads:
+                    if page[27 + n:27 + n + 8] != b"OpusHead":
+                        self.broken = True
+                        break
+                    self.preskip = struct.unpack_from("<H", page, 27 + n + 10)[0]
+                self.heads.append(page)
+            else:
+                if self.head is None:
+                    self.head = ogg_page(self.heads[0], preskip=0) + b"".join(self.heads[1:])
+                start = (self.granule - self.preskip) / 48000.0
+                if not page[5] & 1 and start > 0.05:  # a page that starts a packet
+                    self.cuts.append((start, self.pos + i, self.granule, struct.unpack_from("<I", page, 18)[0]))
+                if g != -1:
+                    self.granule = g
+                self.end = max(0.0, (self.granule - self.preskip) / 48000.0)
+            i += size
+        return i
+
+    def _mp3(self, data):
+        i = 0
+        if self.audio0 is None:  # the start: an ID3 tag, then an Info frame that says how long the encoder delay is
+            if len(data) < 10:
+                return 0
+            if data[:3] == b"ID3":
+                i = 10 + ((data[6] & 127) << 21 | (data[7] & 127) << 14 | (data[8] & 127) << 7 | data[9] & 127)
+                i += 10 if data[5] & 0x10 else 0
+            fr = mp3_frame(data[i:i + 4])
+            if fr is None:
+                if len(data) >= i + 4:
+                    self.broken = True
+                return 0
+            if len(data) < i + fr[0]:
+                return 0
+            self.spf, self.rate = fr[1], fr[2]
+            frame = data[i:i + fr[0]]
+            tag = 4 + ((32 if frame[3] >> 6 != 3 else 17) if fr[1] == 1152 else (17 if frame[3] >> 6 != 3 else 9))
+            if frame[tag:tag + 4] in (b"Xing", b"Info"):
+                flags, off = struct.unpack_from(">I", frame, tag + 4)[0], tag + 8
+                for bit, n in ((1, 4), (2, 4), (4, 100), (8, 4)):
+                    off += n if flags & bit else 0
+                if len(frame) >= off + 24:  # (0 until the file is finished: LAME's usual 576 then)
+                    self.delay = ((frame[off + 21] << 4 | frame[off + 22] >> 4) or 576) + 529
+                i += fr[0]
+            self.audio0 = i
+        while len(data) - i >= 4:
+            fr = mp3_frame(data[i:i + 4])
+            if fr is None:
+                self.broken = True
+                break
+            if len(data) - i < fr[0]:
+                break
+            start = (self.frames * self.spf - self.delay) / float(self.rate)
+            if self.frames % 8 == 0 and start > 0.05:
+                self.cuts.append((start, self.pos + i, 0, 0))
+            self.frames += 1
+            i += fr[0]
+        self.end = max(0.0, (self.frames * self.spf - self.delay) / float(self.rate))
+        return i
+
+    def at(self, t):
+        """The place to start a stream for video time t: (its number, its time)."""
+        self.update()
+        with self.lock:
+            k = max(0, bisect.bisect_right([c[0] for c in self.cuts], t + 1e-6) - 1)
+            return k, self.cuts[k][0]
+
+    def chunks(self, k, finished):
+        """The stream from place k as it is written, until finished() and
+        all of it has been sent (IndexError now, for a place there isn't)."""
+        with self.lock:
+            if not 0 <= k < len(self.cuts):
+                raise IndexError(k)
+            _, off, base, seq = self.cuts[k]
+            head = self.head if k else None
+            shift = seq - len(self.heads)
+        return self._chunks(k > 0 and self.fmt == "opus", off, base, shift, head, finished)
+
+    def _chunks(self, ogg, off, base, shift, head, finished):
+        if head:
+            yield head
+        buf = b""
+        with open(self.path, "rb") as f:
+            f.seek(off)
+            while True:
+                last = finished()  # (before reading: what is there now is all of it)
+                b = f.read(1 << 16)
+                if not ogg:
+                    if b:
+                        yield b
+                    elif last:
+                        return
+                    else:
+                        time.sleep(0.1)
+                    continue
+                buf += b
+                out, i = [], 0
+                while len(buf) - i >= 27 and len(buf) - i >= 27 + buf[i + 26]:
+                    n = buf[i + 26]
+                    size = 27 + n + sum(buf[i + 27:i + 27 + n])
+                    if len(buf) - i < size:
+                        break
+                    out.append(ogg_page(buf[i:i + size], base, shift))
+                    i += size
+                buf = buf[i:]
+                if out:
+                    yield b"".join(out)
+                elif not b:
+                    if last:
+                        return
+                    time.sleep(0.1)
+
+    def excerpt(self, seconds):
+        """The last `seconds` of sound written, as a little sound file."""
+        k, _ = self.at(self.end - seconds)
+        return b"".join(self.chunks(k, lambda: True))
+
+
 class TestBuild(Build):
     """The testing page (the toy page with ?test): a file from ROOT/test/
     through exactly the conversion a tapped YouTube video gets, into
@@ -998,8 +1351,11 @@ class TestBuild(Build):
 
     uses_ytdlp = False
 
-    def __init__(self, yt, kind, audio_ok, path, sound_path, speed, title, yt_id, thumb_file, thumb_id):
+    def __init__(self, yt, kind, audio_ok, path, sound_path, speed, title, yt_id, thumb_file, thumb_id, auto=False):
         Build.__init__(self, yt, "test", kind, audio_ok)
+        self.ask = (sound_path, speed, title, yt_id, thumb_file, thumb_id)  # what the page asked for
+        self.ident = file_ident(path)
+        self.auto = auto       # started by the test folder's watcher (see YouTube.watch_tests)
         self.key = "_test"
         self.out = os.path.join(yt.dir, "_test")
         self.path = path
@@ -1017,7 +1373,9 @@ class TestBuild(Build):
         self.writing = False   # the file was still being written: followed as it grows
         self.live_path = None  # its own sound, encoded as the file grows (see _live_sound)
         self.live_mime = None
+        self.live = None       # ... its places to start from (LiveSound)
         self.live_done = False
+        self.level = None      # how loud that sound is: {"max", "mean"} dB over its last 3 s
         self.wait_reason = ""  # why a file still being written can't play yet
 
     def status(self):
@@ -1027,8 +1385,13 @@ class TestBuild(Build):
             size = os.path.getsize(self.path)
         except OSError:
             size = None
+        recorded = None
+        if self.live is not None:
+            self.live.update()
+            recorded = round(self.live.end, 2)
         s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
                  writing=self.writing, size=size, live=bool(self.live_path) and not self.live_done,
+                 recorded=recorded, level=self.level, auto=self.auto,
                  stamp=self.stamp, wait=self.wait_reason if self.state == "waiting" else "",
                  channel=self.channel, thumb=self.thumb_url, source=self.source,
                  duration=max(self.duration or 0, tr["duration"] if tr and self.writing else 0) or self.duration,
@@ -1037,6 +1400,19 @@ class TestBuild(Build):
                  readyAfter=None if self.t_ready is None else round(self.t_ready, 2),
                  segments=len(tr["segments"]) if tr else 0, converted=round(tr["duration"], 2) if tr else 0)
         return s
+
+    def same_file(self, path):
+        return self.path == path and self.ident is not None and self.ident == file_ident(path)
+
+    def joinable(self, path, kind, audio_ok, ask):
+        """A page asking for this test again (a reload, the toy after the
+        watcher started it): it joins this one instead of starting over."""
+        return (self.state != "failed" and not self.cancelled and self.same_file(path) and self.kind == kind
+                and set(self.audio_ok) <= set(audio_ok) and self.ask == ask)
+
+    def _segment_seconds(self, cfg):
+        base = float(cfg["segmentSeconds"])
+        return min(base, LIVE_SEGMENT_SECONDS) if self.writing else base
 
     def _run(self):
         prep = self.app.prep
@@ -1157,7 +1533,9 @@ class TestBuild(Build):
                                              "-af", "aresample=async=1:first_pts=0", "-ac", "2"] + codec
                              + ["-flush_packets", "1"] + prep.NO_META + [path],
                              stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errf)
+            self.live = LiveSound(path, name)
             self.live_mime, self.live_path = mime, path
+            threading.Thread(target=self._level_worker, daemon=True).start()
             self.audio = {"format": name, "src": "../../../yt/api/test/live/%s%s" % (self.stamp, ext), "mime": mime,
                           "duration": self.duration, "live": True}
             self._publish(growing=True)
@@ -1175,21 +1553,34 @@ class TestBuild(Build):
         self.audio = {"format": name, "src": "%s/audio%s" % (self.stamp, ext), "mime": mime,
                       "duration": prep.source_duration(prep.probe(path), path) or self.duration}
 
-    def live_chunks(self):
-        """The live sound as it is encoded: all there is, then the rest as it
-        comes, until the encoder has finished (or this test was replaced)."""
-        with open(self.live_path, "rb") as f:
-            while True:
-                b = f.read(1 << 16)
-                if b:
-                    yield b
-                elif self.live_done or self.cancelled:
-                    b = f.read()  # written just before it finished
-                    if b:
-                        yield b
-                    return
-                else:
-                    time.sleep(0.1)
+    def live_chunks(self, k=0):
+        """The live sound as it is encoded, from place k (0: the start; see
+        live_at): all there is, then the rest as it comes, until the encoder
+        has finished (or this test was replaced)."""
+        return self.live.chunks(k, lambda: self.live_done or self.cancelled)
+
+    def live_at(self, t):
+        """Where a stream of the live sound can start for video time t."""
+        k, start = self.live.at(t)
+        return {"cut": k, "from": round(start, 6), "recorded": round(self.live.end, 3)}
+
+    def _level_worker(self):
+        """How loud the live sound is, every few seconds (the debug box shows
+        it: a silent recording explains a toy without sound)."""
+        while not (self.live_done or self.cancelled):
+            time.sleep(4)
+            try:
+                if self.live.end < 1:
+                    continue
+                p = subprocess.run(self.app.prep.FF_HEAD[:-2] + ["-loglevel", "info", "-i", "pipe:0", "-vn",
+                                   "-af", "volumedetect", "-f", "null", "-"], input=self.live.excerpt(3),
+                                   capture_output=True, timeout=20)
+                err = p.stderr.decode("utf-8", "replace")
+                v = {k: float(m) for k, m in re.findall(r"(max|mean)_volume: (-?[0-9.]+|-inf) dB", err)
+                     if m != "-inf"}
+                self.level = {"max": v.get("max", -91.0), "mean": v.get("mean", -91.0)}
+            except Exception as e:  # only for the debug box
+                self.app.log("test: sound level: %s" % e)
 
     def _title_worker(self):
         if not self.yt_id or self.given_title:

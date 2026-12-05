@@ -13,6 +13,7 @@
  */
 const { chromium } = require('playwright');
 const fs = require('fs');
+const { spawn } = require('child_process');
 const path = require('path');
 
 const [base, pin, root, funnel, key] = process.argv.slice(2);
@@ -284,6 +285,31 @@ async function followPlayback(toy, label, backend, ended) {
     /playable after \d/.test(dbg), dbg);
   check('test page: stays on the player at the end', await toy5.isVisible('#player') && !(await toy5.isVisible('#home')));
   await toy5.screenshot({ path: path.join(root, 'shot-yt-testpage.png') });
+
+  console.log('the testing page on a file still being written (YouTube-like picture, sound from a finished file)');
+  const live = path.join(root, 'test', 'live.mp4');
+  const src = path.join(root, 'fake-media', 'video.mp4');
+  const writeSecs = SECONDS / 0.7; // slower than it plays: waits at the edge
+  const writer = spawn('python3', ['-c', [
+    'import sys, time',
+    'data = open(sys.argv[1], "rb").read(); n = int(float(sys.argv[3]) * 10); step = max(1, len(data) // n)',
+    'o = open(sys.argv[2], "wb")',
+    'for i in range(0, len(data), step): o.write(data[i:i + step]); o.flush(); time.sleep(0.1)'].join('\n'),
+    src, live, String(writeSecs)]);
+  await toy5.waitForTimeout(1000);
+  await toy5.goto(base + '?test=live.mp4&audio=beeps.webm');
+  const livePrep = await toy5.waitForFunction(() => {
+    const p = document.getElementById('prep');
+    return !p.hidden && /while it is written/.test(document.getElementById('preptext').textContent) &&
+      document.getElementById('preptext').textContent;
+  }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
+  check('being written: says it follows the file (' + livePrep + ')', !!livePrep, livePrep);
+  await toy5.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 60000, polling: 100 });
+  check('being written: plays before the file is complete', writer.exitCode === null);
+  await followPlayback(toy5, 'being written', 'webcodecs',
+    () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended');
+  writer.kill();
   await toy5.close();
 
   console.log('the toy\'s secret Funnel link');

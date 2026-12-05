@@ -160,6 +160,24 @@ def make_test_folder(d):
         ff(["-f", "lavfi", "-i", "testsrc2=size=%s:rate=1:duration=1" % size, "-frames:v", "1", os.path.join(d, name)])
 
 
+SLOW_COPY = r"""
+import sys, time
+src, dst, seconds = sys.argv[1], sys.argv[2], float(sys.argv[3])
+data = open(src, "rb").read()
+step = max(1, len(data) // int(seconds * 10))
+with open(dst, "wb") as o:
+    for i in range(0, len(data), step):
+        o.write(data[i:i + step])
+        o.flush()
+        time.sleep(0.1)
+"""
+
+
+def slow_copy(src, dst, seconds):
+    """A file being written (a copy, a download) over about `seconds`."""
+    return subprocess.Popen([sys.executable, "-c", SLOW_COPY, src, dst, str(seconds)])
+
+
 class FakeOembed(http.server.BaseHTTPRequestHandler):
     """YouTube's oEmbed: a video's title and channel."""
 
@@ -511,7 +529,45 @@ def test_page(toy, root):
           abs(prep.media_duration(a) - SECONDS) < 0.2 and not check_prep.beep_onsets(a), (j, a))
     check("thumb=cover.png", j.get("thumb", "").endswith("/thumb.png"), j.get("thumb"))
 
-    # 5. a YouTube tap cancels a test; the test's status then says so
+    # 5. files still being written (TSTREAM_TEST_SETTLE=2: done 2 s after the last write)
+    w = slow_copy(os.path.join(tdir, "video.mp4"), os.path.join(tdir, "copying.mp4"), 4)
+    time.sleep(0.5)
+    st, j, _ = start({"file": "copying.mp4"})
+    seen = []
+    wait_for(lambda: seen.append(toy.get("/yt/api/test")[1]) or seen[-1].get("finished")
+             or seen[-1].get("state") == "failed", 60, every=0.2)
+    j = seen[-1]
+    check("an MP4 still being copied: waits for it (its index comes last), then converts",
+          any(x.get("state") == "waiting" and x.get("size") for x in seen) and j.get("finished")
+          and not j.get("writing"), [(x.get("state"), x.get("size")) for x in seen[::10]])
+    check_item(toy, root, "_test", "h264", ".m4a")
+    w.wait()
+
+    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live.mp4"), 8)
+    time.sleep(0.5)
+    st, j, _ = start({"file": "live.mp4", "sound": "beeps.webm", "audio": ["opus", "mp3"]})
+    wait_for(lambda: toy.get("/yt/api/test")[1].get("state") in ("ready", "failed"), 60, every=0.2)
+    j = toy.get("/yt/api/test")[1]
+    check("a picture still being written, sound from a finished file: plays while it is written",
+          j.get("state") == "ready" and j.get("writing") and w.poll() is None, (j, w.poll()))
+    j = finish()
+    check("then follows it to the end", j.get("finished") and "still being written" in j["source"][0], j)
+    check_item(toy, root, "_test", "h264", ".opus")
+    w.wait()
+
+    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live2.mp4"), 4)
+    time.sleep(0.5)
+    st, j, _ = start({"file": "live2.mp4", "kind": "mpeg1", "audio": ["mp3"]})
+    wait_for(lambda: toy.get("/yt/api/test")[1].get("state") in ("ready", "failed"), 60, every=0.2)
+    done_first = w.poll() is not None
+    j = finish()
+    m = json.load(open(os.path.join(out, "manifest.json")))
+    a = os.path.join(out, m["audio"][0]["src"])
+    check("its own sound (here silence): plays once all of it is written, all of it",
+          done_first and j.get("finished") and m["tracks"][0]["frames"] == SECONDS * 30
+          and abs(prep.media_duration(a) - SECONDS) < 0.2, (done_first, j.get("state"), m["tracks"][0]["frames"]))
+
+    # 6. a YouTube tap cancels a test; the test's status then says so
     st, j, _ = start({"file": "video.mp4", "speed": 50})
     toy.req("POST", "/yt/api/play", {"id": "testcancel1", "kind": "h264", "audio": ["opus", "mp3"]})
     _, j, _ = toy.get("/yt/api/test")
@@ -597,7 +653,8 @@ def main():
     port = test_add.free_port()
     oembed = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeOembed)
     threading.Thread(target=oembed.serve_forever, daemon=True).start()
-    env = dict(os.environ, FAKE_ROOT=root, TSTREAM_YT_OEMBED="http://127.0.0.1:%d/oembed" % oembed.server_port)
+    env = dict(os.environ, FAKE_ROOT=root, TSTREAM_YT_OEMBED="http://127.0.0.1:%d/oembed" % oembed.server_port,
+               TSTREAM_TEST_SETTLE="2")
     log = open(os.path.join(root, "addserver.log"), "w")
     srv = subprocess.Popen([sys.executable, "-u", os.path.join(REPO, "add", "addserver.py"), "--root", root,
                             "--port", str(port), "--prep-dir", os.path.join(REPO, "prep")],

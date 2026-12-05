@@ -58,6 +58,7 @@ AUDIO = {  # what the toy can play -> how YouTube's sound is kept (no re-encodin
 AUDIO_NAMES = ("opus", "mp4", "mp3")
 TEST_NAME = re.compile(r"^[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,200}$")  # a file right in ROOT/test/
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+WRITING_SECONDS = float(os.environ.get("TSTREAM_TEST_SETTLE") or 10)  # a test file changed this recently is still being written
 
 
 class RWLock:
@@ -813,7 +814,8 @@ class Build:
                               "duration": duration}
                 return
         if a is None:
-            inp = ["-f", "lavfi", "-t", "%.3f" % self.duration, "-i", "anullsrc=r=44100:cl=stereo"]
+            duration = prep.source_duration(info, src) or self.duration
+            inp = ["-f", "lavfi", "-t", "%.3f" % duration, "-i", "anullsrc=r=44100:cl=stereo"]
         else:
             inp = ["-i", src, "-map", "0:a:0"]
         self._ffmpeg(inp + ["-vn", "-sn", "-dn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame",
@@ -841,7 +843,7 @@ class Build:
             "id": "yt-%s" % self.vid,
             "title": self.title,
             "category": "YouTube",
-            "duration": round(self.duration if growing else self.track["duration"], 6),
+            "duration": round(max(self.duration, self.track["duration"]) if growing else self.track["duration"], 6),
             "v": self.stamp,
             "audio": [self.audio],
             "tracks": [self.track],
@@ -863,16 +865,21 @@ class Build:
             self.state = "converting"
 
 
-# Copies a file at a set speed (KB/s), like a download: the testing page's
-# picture then arrives the way YouTube's does.
+# Copies a file at a set speed (KB/s, "inf": as fast as it can), like a
+# download: the testing page's picture then arrives the way YouTube's does.
+# With `settle`, a file still being written is followed until it hasn't
+# changed for that many seconds.
 COPIER = r"""
-import sys, time
-src, dst, rate = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 1024
+import os, sys, time
+src, dst, rate, settle = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 1024, float(sys.argv[4])
 t0, n = time.monotonic(), 0
 with open(src, "rb") as f, open(dst, "wb") as o:
     while True:
         b = f.read(16384)
         if not b:
+            if -1 < time.time() - os.fstat(f.fileno()).st_mtime < settle:
+                time.sleep(0.2)
+                continue
             break
         o.write(b)
         o.flush()
@@ -881,6 +888,20 @@ with open(src, "rb") as f, open(dst, "wb") as o:
         if ahead > 0:
             time.sleep(ahead)
 """
+
+
+def still_written(path):
+    """A test file that changed in the last few seconds: something (a copy, a
+    download, a recording) is still writing it."""
+    try:
+        return -1 < time.time() - os.stat(path).st_mtime < WRITING_SECONDS
+    except OSError:
+        return False
+
+
+def video_stream(info):
+    return next((st for st in info.get("streams", []) if st.get("codec_type") == "video"
+                 and not (st.get("disposition") or {}).get("attached_pic")), None)
 
 
 def moov_last(path):
@@ -948,11 +969,17 @@ class TestBuild(Build):
         self.thumb_url = None
         self.source = []
         self.t_done = None
+        self.writing = False   # the file was still being written: followed as it grows
 
     def status(self):
         s = Build.status(self)
         tr = self.track
+        try:
+            size = os.path.getsize(self.path)
+        except OSError:
+            size = None
         s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
+                 writing=self.writing, size=size,
                  channel=self.channel, thumb=self.thumb_url, duration=self.duration, source=self.source,
                  speed=self.speed, finished=self.state == "done",
                  elapsed=round(self.t_done if self.t_done is not None else time.time() - self.t0, 2),
@@ -974,34 +1001,38 @@ class TestBuild(Build):
                             os.remove(p)
                         except OSError:
                             pass
-        info = prep.probe(self.path)
-        video = next((st for st in info.get("streams", []) if st.get("codec_type") == "video"
-                      and not (st.get("disposition") or {}).get("attached_pic")), None)
+        info = self._wait_readable() if still_written(self.path) else None
+        self.writing = info is not None
+        if info is None:
+            info = prep.probe(self.path)
+        video = video_stream(info)
         if video is None:
             raise RuntimeError("%s has no picture." % self.file)
+        sinfo = prep.probe(self.sound_path) if self.sound_path else None
         self.duration = prep.source_duration(info, self.path)
-        if not self.duration or self.duration > MAX_SECONDS:
+        if self.writing:  # its length so far; the sound's, when that comes from a finished file
+            self.duration = max(self.duration or 0, (sinfo and prep.source_duration(sinfo, self.sound_path)) or 0) or 1.0
+        elif not self.duration or self.duration > MAX_SECONDS:
             raise RuntimeError("This video is too long (over 4 hours) or has no length.")
         if not self.title:
             self.title = prep.clean_title(os.path.splitext(self.file)[0])
-        self.source = [describe(self.file, info)]
+        self.source = [describe(self.file, info) + (" (still being written: followed as it grows)"
+                                                    if self.writing else "")]
         if self.sound_path:
-            self.source.append("sound from " + describe(os.path.basename(self.sound_path), prep.probe(self.sound_path)))
+            self.source.append("sound from " + describe(os.path.basename(self.sound_path), sinfo))
         for target in (self._title_worker, self._thumb_worker):
             threading.Thread(target=target, daemon=True).start()
 
         size = os.path.getsize(self.path)
         self.yt.make_room(prep.space_needed(dict(cfg, videoTracks=[self.kind]), self.duration, 0)
-                          + (2 * size if self.speed else 0))
+                          + (2 * size if self.speed or self.writing else 0))
         src_fps = prep.parse_rate(video.get("avg_frame_rate") or "") or prep.parse_rate(video.get("r_frame_rate") or "")
-        sound_src = self.sound_path or self.path
-        sound = lambda: self._sound_file(sound_src)  # noqa: E731
-        if not self.speed:
+        if not self.speed and not self.writing:
             self.state = "converting"
-            self._convert(self.path, None, None, 0, src_fps, sound)
+            self._convert(self.path, None, None, 0, src_fps, lambda: self._sound_file(self.sound_path or self.path))
         else:
             src = self.path
-            if moov_last(src):  # as YouTube sends it: the index first
+            if not self.writing and moov_last(src):  # as YouTube sends it: the index first
                 self.source[0] += " (index at the end: rewritten to stream it)"
                 src = os.path.join(self.work, "remux.mp4")
                 self._ffmpeg(["-i", self.path, "-map", "0:v:0", "-c", "copy", "-movflags",
@@ -1009,16 +1040,47 @@ class TestBuild(Build):
             dest = os.path.join(self.work, "video" + os.path.splitext(src)[1])
             cerr = tempfile.TemporaryFile()
             self.state = "downloading"
-            copier = self._spawn([sys.executable, "-c", COPIER, src, dest, "%g" % self.speed],
+            copier = self._spawn([sys.executable, "-c", COPIER, src, dest, "%g" % (self.speed or float("inf")),
+                                  "%g" % (WRITING_SECONDS if self.writing else 0)],
                                  stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=cerr)
 
             def copy_error():
                 cerr.seek(0)
                 return RuntimeError("Copying %s failed: %s" % (self.file, cerr.read().decode("utf-8", "replace")[-300:]))
 
-            self._convert(dest, copier, copy_error, os.path.getsize(src), src_fps, sound)
+            def sound():
+                if self.sound_path or not self.writing:
+                    return self._sound_file(self.sound_path or self.path)
+                # its own sound (or silence as long as it): only once all of it is written,
+                # like YouTube's one-file format
+                if copier.wait() != 0:
+                    return  # the picture's thread reports this
+                self.duration = prep.source_duration(prep.probe(dest), dest) or self.duration
+                if self.duration > MAX_SECONDS:
+                    raise RuntimeError("This video is too long (over 4 hours).")
+                self._sound_file(dest)
+
+            self._convert(dest, copier, copy_error, 0 if self.writing else os.path.getsize(src), src_fps, sound)
         self.t_done = time.time() - self.t0
         self.state, self.pct = "done", 100
+
+    def _wait_readable(self):
+        """For a file still being written: its streams, once they can be read
+        (an MP4 has its index at the end until it is complete), or None when
+        the writing stopped first."""
+        while still_written(self.path):
+            if self.cancelled:
+                raise RuntimeError("cancelled")
+            if not moov_last(self.path):
+                try:
+                    info = self.app.prep.probe(self.path)
+                    if video_stream(info):
+                        return info
+                except RuntimeError:
+                    pass  # too little of it yet
+            self.state = "waiting"
+            time.sleep(1)
+        return None
 
     def _title_worker(self):
         if not self.yt_id or self.given_title:

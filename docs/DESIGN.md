@@ -215,9 +215,11 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
 - **Player:** with `growing`, `player.js` re-reads the manifest every 1.5 s
   (cache-busted), waits at the end of the converted segments instead of
   ending, pauses the sound 0.4 s before the edge (state `buffering`,
-  `edgeWait`) and resumes once 3 s more are converted, keeps seeks 1 s inside
-  the converted part, and fails with a plain message if the manifest
-  disappears (404) or belongs to another build.
+  `edgeWait`) and resumes once 3 s more are converted (each further wait
+  asks for twice as much, up to 30 s: a conversion slower than the video
+  stops it a few times for longer rather than every few seconds), keeps
+  seeks 1 s inside the converted part, and fails with a plain message if the
+  manifest disappears (404) or belongs to another build.
 - **yt-dlp lock:** an `RWLock`: list reads, downloads and builds share it; the
   hourly update takes it alone, so yt-dlp is never replaced mid-run.
 - **Testing page:** the toy page with `?test` (see the README) is
@@ -239,16 +241,32 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   folder, else `prep.make_thumb`. `GET /yt/api/test` adds the timings and the
   source's streams for the page's debug box.
   A test file changed in the last 10 s (`WRITING_SECONDS`,
-  `TSTREAM_TEST_SETTLE` in tests) is still being written. Without `sound`,
-  the build waits (state `waiting`) until the file has not changed for that
-  long, then converts it like a finished file. Its own sound, or silence as
-  long as it, needs all of it, and converting the picture meanwhile would
-  leave nothing to play live. With `sound`, the picture is followed as it
-  grows: once it can be read (an MP4 whose index comes last can't be read
-  until it is complete), the copier follows it, at `speed` or as fast as it
-  can, until it has not changed for that long. The manifest's duration is
-  then the length so far, or the sound file's length if that is longer, and
-  never less than what is converted.
+  `TSTREAM_TEST_SETTLE` in tests) is still being written. Once ffprobe can
+  read it (an MP4 whose index comes last can't be read until it is
+  complete) and it has sound (its own, or `sound`), it is followed as it
+  grows: the copier follows it, at `speed` or as fast as it can, until it
+  has not changed for that long, and the feeder hands it to ffmpeg. The
+  manifest's duration is the length so far (or the `sound` file's length if
+  that is longer), never less than what is converted, and the player takes
+  it up at each poll. Its own sound can't be cut from an incomplete file,
+  so `_live_sound` runs a second ffmpeg on the same growing copy (its own
+  feeder) that encodes the sound as it comes (Opus in Ogg, else MP3;
+  `aresample=async=1:first_pts=0`, flushed every packet) into
+  `<stamp>/audio.<ext>`. The manifest's audio entry is then
+  `{"live": true, "src": "../../../yt/api/test/live/<stamp>.<ext>"}`:
+  `GET /yt/api/test/live/<stamp>.<ext>` sends that file from its start and
+  then each new piece, with no length (HTTP/1.0: the end is the connection
+  closing), until the encoder is done, like an internet radio station. Such
+  a stream doesn't take one of the 24 request slots (at most 4 at once,
+  closed after an hour without reading). In the player, a live sound can't
+  seek (`canSeek()` is false; the page says "No skipping"), so its own seeks
+  (load, a decoder restart) move only the picture to the sound. Once the
+  encoder is done, the manifest names the finished file instead; the
+  player's next seek, or playing again after the end, reattaches the
+  `<audio>` to it (`_leaveLive`) and seeks as usual. A file without any
+  sound and without `sound` is waited for (state `waiting`, `wait` says
+  why), then converted like a finished file: its silence needs its length.
+  An MP4 whose index comes last is waited for the same way.
 
 ## How prep runs FFmpeg
 
@@ -317,11 +335,15 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # cache + eviction, cancel, quick taps A-B-A, offline, expired sign-in;
                         # testing page: MP4 with its index last fed slowly, AAC/Opus/MP3/silence,
                         # sound from another file, titles and pictures, bad names, files still being
-                        # copied (waited for, then live) or written with another sound (followed)
+                        # copied (MP4 index last: waited for, then live), written with another sound
+                        # (followed), recordings (MKV/Opus, TS/MP3) followed with their sound streamed
+                        # live: the stream grows, then is the finished file; every frame + beep
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
                         # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
                         # the testing page (?test) the same way, full screen on the first tap, an MP4
-                        # still being copied, a picture still being written
+                        # still being copied, a picture still being written, recordings with their
+                        # own sound streamed live (MKV/Opus, TS/MP3): in sync, no skipping until
+                        # complete, then seeks with the finished sound
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

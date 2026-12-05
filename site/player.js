@@ -355,6 +355,9 @@
     this.feedDone = false;
     this.growing = false;
     this.edgeWait = false;    // sound paused because the conversion is not this far yet
+    this.edgeWaits = 0;       // how often: each wait asks for more before going on
+    this.live = false;        // the sound is a live stream (testing page: a file still being written)
+    this.finalAudio = null;   // ...and the finished sound file, once there is one
     this.lastPoll = 0;
     this.minTs = 0;
     this.epoch = 0;
@@ -459,6 +462,7 @@
       var a = self._pickAudio(m.audio || []);
       if (!a) throw new Error('This device cannot play any of the audio formats');
       self.audioInfo = a;
+      self.live = !!a.live;
       return self._pickTrack(m.tracks || []);
     }).then(function (track) {
       alive();
@@ -714,6 +718,11 @@
       tr.segments = t.segments;
       tr.frames = t.frames;
       tr.duration = t.duration;
+      if (m.duration > self.duration) self.duration = m.duration; // a file still being written gets longer
+      if (self.live) {
+        var done = (m.audio || []).filter(function (x) { return !x.live; });
+        self.finalAudio = done.length ? self._pickAudio(done) : null;
+      }
       if (!m.growing) {
         self.growing = false;
         self.duration = m.duration;
@@ -734,16 +743,21 @@
   };
 
   // Pauses the sound just before the end of what is converted, and starts it
-  // again once 3 s more are there (or the conversion has finished).
+  // again once 3 s more are there (or the conversion has finished). A
+  // conversion slower than the video would stop it every few seconds, so
+  // each wait asks for twice as much as the last (up to 30 s): fewer stops.
+  P.edgeNeed = function () { return Math.min(30, 3 * Math.pow(2, Math.max(0, this.edgeWaits - 1))); };
+
   P._edge = function (c) {
     var ahead = this.availableEnd() - c / 1e6;
     if (this.edgeWait) {
-      if (!this.growing || ahead > 3) {
+      if (!this.growing || ahead > this.edgeNeed()) {
         this.edgeWait = false;
         this.play();
       }
     } else if (this.growing && !this.audio.paused && !this.seeking && ahead < 0.4) {
       this.edgeWait = true;
+      this.edgeWaits++;
       this.audio.pause();
       this._setState('buffering');
     }
@@ -918,12 +932,15 @@
     var max = Math.max(0, this.duration - 0.2);
     if (this.growing) max = Math.min(max, Math.max(0, this.availableEnd() - 1)); // not past the conversion
     t = Math.max(0, Math.min(t, max));
+    if (this.live) t = a.currentTime; // a live stream can't move: the picture goes to the sound
     this.edgeWait = false;
     this._resumeAfterSeek = resume;
     this.seeking = true;
     this._setState('seeking');
     if (!a.paused) a.pause();
-    try { a.currentTime = t; } catch (e) { /* metadata not ready; handled by load() */ }
+    if (!this.live) {
+      try { a.currentTime = t; } catch (e) { /* metadata not ready; handled by load() */ }
+    }
     return this._videoSeek(t, 'exact').then(function () {
       if (token !== self.seekToken || self.destroyed) return;
       return new Promise(function (resolve) {
@@ -1027,7 +1044,10 @@
   P.play = function () {
     var self = this;
     if (!this.backend || this.state === 'error') return Promise.resolve();
-    if (this.state === 'ended' || this.audio.ended) return this._seekInternal(0, true);
+    if (this.state === 'ended' || this.audio.ended) {
+      if (this.live) return this.finalAudio ? this._leaveLive(0, true).catch(noop) : Promise.resolve();
+      return this._seekInternal(0, true);
+    }
     if (this.seeking) {
       this._resumeAfterSeek = true; // play as soon as the seek lands
       return Promise.resolve();
@@ -1055,7 +1075,41 @@
     if (!this.backend || this.state === 'error') return Promise.resolve();
     var resume = this.seeking ? this._resumeAfterSeek
       : !this.audio.paused || this.state === 'playing' || this.edgeWait;
+    if (this.live) {
+      if (!this.finalAudio) return Promise.resolve(); // see canSeek()
+      return this._leaveLive(t, resume).catch(noop);
+    }
     return this._seekInternal(t, resume).catch(noop);
+  };
+
+  // False while the sound is a live stream (a file still being written):
+  // it plays from the start to wherever the file has got to, no skipping.
+  P.canSeek = function () { return !this.live || !!this.finalAudio; };
+
+  // Once the whole sound of a live test is converted, a seek (or playing
+  // again after the end) carries on with the finished file, which can seek.
+  P._leaveLive = function (t, resume) {
+    var self = this, a = this.audio, token = ++this.seekToken;
+    this.edgeWait = false;
+    this._resumeAfterSeek = resume; // play/pause meanwhile change it
+    this.seeking = true; // the old stream's pause/emptied are not the user's
+    this._setState('seeking');
+    this.live = false;
+    this.audioInfo = this.finalAudio;
+    this.finalAudio = null;
+    a.src = this.base + this.audioInfo.src + this.v;
+    a.load();
+    return this._waitAudioMetadata().then(function () {
+      if (token !== self.seekToken || self.destroyed) return;
+      var ad = a.duration;
+      if (!self.growing && ad && isFinite(ad)) self.duration = Math.min(self.duration, ad) || self.duration;
+      return self._seekInternal(t, self._resumeAfterSeek);
+    }, function (err) {
+      if (token !== self.seekToken || self.destroyed) return;
+      self.seeking = false;
+      self._fail(err);
+      throw err;
+    });
   };
 
   // Re-align the picture with the sound without stopping the sound.
@@ -1089,6 +1143,7 @@
       queued: this.queue.length,
       bufferedSec: this.bufferedAhead(),
       growing: this.growing,
+      live: this.live,
       availableEnd: this.availableEnd(),
       segmentsCached: Object.keys(this.segCache).length,
       resyncs: this.st.resyncs,

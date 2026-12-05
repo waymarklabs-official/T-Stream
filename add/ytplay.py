@@ -429,6 +429,12 @@ class YouTube:
         b.start()
         return b.status()
 
+    def test_live(self, stamp):
+        """The test whose live sound (see TestBuild._live_sound) is <stamp>."""
+        with self.lock:
+            b = self.build
+        return b if isinstance(b, TestBuild) and b.stamp == stamp and b.live_path else None
+
     def test_status(self):
         with self.lock:
             b = self.build
@@ -904,6 +910,10 @@ def video_stream(info):
                  and not (st.get("disposition") or {}).get("attached_pic")), None)
 
 
+def audio_stream(info):
+    return next((st for st in info.get("streams", []) if st.get("codec_type") == "audio"), None)
+
+
 def moov_last(path):
     """True for an MP4/MOV with its index after the picture: nothing can
     read it while it is still arriving."""
@@ -970,6 +980,10 @@ class TestBuild(Build):
         self.source = []
         self.t_done = None
         self.writing = False   # the file was still being written: followed as it grows
+        self.live_path = None  # its own sound, encoded as the file grows (see _live_sound)
+        self.live_mime = None
+        self.live_done = False
+        self.wait_reason = ""  # why a file still being written can't play yet
 
     def status(self):
         s = Build.status(self)
@@ -979,8 +993,10 @@ class TestBuild(Build):
         except OSError:
             size = None
         s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
-                 writing=self.writing, size=size,
-                 channel=self.channel, thumb=self.thumb_url, duration=self.duration, source=self.source,
+                 writing=self.writing, size=size, live=bool(self.live_path) and not self.live_done,
+                 stamp=self.stamp, wait=self.wait_reason if self.state == "waiting" else "",
+                 channel=self.channel, thumb=self.thumb_url, source=self.source,
+                 duration=max(self.duration or 0, tr["duration"] if tr and self.writing else 0) or self.duration,
                  speed=self.speed, finished=self.state == "done",
                  elapsed=round(self.t_done if self.t_done is not None else time.time() - self.t0, 2),
                  readyAfter=None if self.t_ready is None else round(self.t_ready, 2),
@@ -1048,32 +1064,97 @@ class TestBuild(Build):
                 cerr.seek(0)
                 return RuntimeError("Copying %s failed: %s" % (self.file, cerr.read().decode("utf-8", "replace")[-300:]))
 
-            self._convert(dest, copier, copy_error, 0 if self.writing else os.path.getsize(src), src_fps,
-                          lambda: self._sound_file(self.sound_path or self.path))
+            if self.writing and not self.sound_path:  # its own sound, live: it is not all there yet
+                sound = lambda: self._live_sound(dest, copier)
+            else:
+                sound = lambda: self._sound_file(self.sound_path or self.path)
+            self._convert(dest, copier, copy_error, 0 if self.writing else os.path.getsize(src), src_fps, sound)
         self.t_done = time.time() - self.t0
         self.state, self.pct = "done", 100
 
     def _wait_readable(self):
         """For a file still being written: its streams, once they can be read
-        while it grows, or None once it is complete. Only a picture whose
-        sound comes from another file is followed as it grows. A file's own
-        sound needs all of the file, so that file is waited for and then
-        converted live like a finished one (else it would be converted by the
-        time its sound could play). An MP4 also has its index at the end until
-        it is complete."""
+        while it grows (then it is followed as it grows, its own sound
+        streamed live, see _live_sound), or None once it is complete. An MP4
+        has its index at the end until it is complete, and a picture without
+        any sound needs its length for the silence: those are waited for and
+        then converted like a finished file."""
         while still_written(self.path):
             if self.cancelled:
                 raise RuntimeError("cancelled")
-            if self.sound_path and not moov_last(self.path):
+            if moov_last(self.path):
+                self.wait_reason = "it is an MP4 with its index at the end, which comes last"
+            else:
+                self.wait_reason = "too little of it to read yet"
                 try:
                     info = self.app.prep.probe(self.path)
-                    if video_stream(info):
+                    if video_stream(info) and (self.sound_path or audio_stream(info)):
                         return info
+                    if video_stream(info):
+                        self.wait_reason = "it has no sound, and the silence needs its length"
                 except RuntimeError:
-                    pass  # too little of it yet
+                    pass
             self.state = "waiting"
             time.sleep(1)
         return None
+
+    def _live_sound(self, src, dl):
+        """The sound of a file still being written, encoded as the file grows
+        (Opus in Ogg, else MP3) into one file that the toy plays as an endless
+        stream (yt/api/test/live/..., see live_chunks) while the picture
+        converts. Once the file is complete, that file is the sound in the
+        manifest: a page opened then can seek in it."""
+        prep = self.app.prep
+        cfg = self.app.config()
+        name = "opus" if "opus" in self.audio_ok else "mp3"
+        ext, mime = (".opus", AUDIO["opus"]["mime"]) if name == "opus" else (".mp3", "audio/mpeg")
+        path = os.path.join(self.out, self.stamp, "audio" + ext)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        open(path, "wb").close()
+        codec = (["-ar", "48000", "-c:a", "libopus", "-b:a", cfg["opusBitrate"], "-f", "ogg",
+                  "-page_duration", "200000"] if name == "opus"
+                 else ["-ar", "44100", "-c:a", "libmp3lame", "-b:a", cfg["mp3Bitrate"], "-f", "mp3"])
+        errf = tempfile.TemporaryFile()
+        try:
+            # first_pts=0: the sound starts at 0 like the picture (silence
+            # first if the sound starts late), and gaps are filled
+            ff = self._spawn(prep.FF_HEAD + ["-i", "pipe:0", "-map", "0:a:0", "-vn", "-sn", "-dn",
+                                             "-af", "aresample=async=1:first_pts=0", "-ac", "2"] + codec
+                             + ["-flush_packets", "1"] + prep.NO_META + [path],
+                             stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=errf)
+            self.live_mime, self.live_path = mime, path
+            self.audio = {"format": name, "src": "../../../yt/api/test/live/%s%s" % (self.stamp, ext), "mime": mime,
+                          "duration": self.duration, "live": True}
+            self._publish(growing=True)
+            feeder = threading.Thread(target=self._feed, args=(src, dl, ff, 0), daemon=True)
+            feeder.start()
+            ff.wait()
+            feeder.join()
+        finally:
+            self.live_done = True
+        if self.cancelled:
+            return
+        if ff.returncode != 0:
+            errf.seek(0)
+            raise RuntimeError("Converting the sound failed: %s" % errf.read().decode("utf-8", "replace")[-300:])
+        self.audio = {"format": name, "src": "%s/audio%s" % (self.stamp, ext), "mime": mime,
+                      "duration": prep.source_duration(prep.probe(path), path) or self.duration}
+
+    def live_chunks(self):
+        """The live sound as it is encoded: all there is, then the rest as it
+        comes, until the encoder has finished (or this test was replaced)."""
+        with open(self.live_path, "rb") as f:
+            while True:
+                b = f.read(1 << 16)
+                if b:
+                    yield b
+                elif self.live_done or self.cancelled:
+                    b = f.read()  # written just before it finished
+                    if b:
+                        yield b
+                    return
+                else:
+                    time.sleep(0.1)
 
     def _title_worker(self):
         if not self.yt_id or self.given_title:

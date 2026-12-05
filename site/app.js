@@ -386,7 +386,8 @@
   // The Pi starts converting a video as soon as it arrives in that folder:
   // the page joins that conversion (a reload too) rather than starting
   // over, and plain ?test waits for a video and moves on to the next one.
-  function startTest() {
+  // joinOnly: join the test another screen started, never start it (see follow)
+  function startTest(joinOnly) {
     var file = params.test || ''; // none: the Pi takes the video that arrived last
     var watch = !file; // ... and the page moves on to a newer one when it arrives
     var item = { id: 'yt-test', test: true, title: params.title || file || 'Testing page', duration: 0, thumb: '',
@@ -396,15 +397,29 @@
     $('poster').hidden = true;
     if (params.debug !== '0') $('debug').hidden = false;
     showPrep(0, file ? 'Converting ' + file + '...' : 'Looking for the newest video in the test folder...');
-    var token = ++yt.prepToken, misses = 0, stamp = null;
+    var token = ++yt.prepToken, misses = 0, stamp = null, followed = null, parked = false;
     function alive() { return token === yt.prepToken && current === item; }
+    // Says why it can't play; plain ?test still looks out for the next video meanwhile.
+    function park(msg) {
+      prepFailed(msg);
+      parked = true;
+      if (watch) yt.prepTimer = setTimeout(poll, 2000);
+    }
     function follow(s) {
       if (!alive()) return;
       misses = 0;
       if (stamp === null) stamp = s.stamp;
       if (s.stamp && s.stamp !== stamp) {
-        if (watch && s.state !== 'none') return startTest(); // a newer video arrived: join it
+        // A newer video arrived (the Pi started it, or another file): join it, or start it for this
+        // screen. The same video started again by another screen: only join it. (Two screens that
+        // play different sounds would otherwise start it over for each other again and again.)
+        if (watch && s.state !== 'none') return startTest(!s.auto && s.file === followed);
         return prepFailed('Another test was started (on another screen?). Reload to start this one again.');
+      }
+      followed = s.file;
+      if (parked) {
+        yt.prepTimer = setTimeout(poll, 2000);
+        return;
       }
       s.rate = convRate(item, s);
       item.testStatus = s;
@@ -418,8 +433,8 @@
         if (!player || !player.stats().drawn) $('poster').hidden = false;
       }
       if (s.duration) item.duration = s.duration;
-      if (s.state === 'failed') return prepFailed(s.error || 'It could not be converted.');
-      if (s.state === 'none') return prepFailed('Another video was started on the video box.');
+      if (s.state === 'failed') return park(s.error || 'It could not be converted.');
+      if (s.state === 'none') return park('Another video was started on the video box.');
       if (s.state !== 'ready') {
         var f = s.file || file, mb = s.size ? ' (' + (s.size / 1e6).toFixed(1) + ' MB so far)' : '';
         showPrep(s.pct || 0, s.state === 'waiting' ? 'Waiting for ' + f + ' to be complete' + mb +
@@ -445,9 +460,11 @@
       if (!alive()) return;
       ytApi('POST', 'yt/api/test', {
         file: file, sound: params.audio || '', kind: kind, audio: ytAudio(), speed: +params.speed || 0,
-        title: params.title || '', yt: params.yt || '', thumb: params.thumb || '', restart: params.restart === '1'
+        title: params.title || '', yt: params.yt || '', thumb: params.thumb || '',
+        restart: !joinOnly && params.restart === '1', join: !!joinOnly
       }).then(follow, function (err) {
         if (!alive()) return;
+        if (err.status === 409) return park(err.message); // (another screen's, for a sound this one can't play)
         var files = err.data && err.data.files;
         if (watch && err.data && err.data.novideo) { // the folder is there, with no video yet
           showPrep(0, 'Waiting for a video in the test folder: it starts by itself as soon as one arrives.');

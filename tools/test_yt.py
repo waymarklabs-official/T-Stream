@@ -706,6 +706,38 @@ def test_page(toy, root):
     _, j5, _ = start({"file": "video.mp4", "speed": 300})
     check("... also once it has finished (it plays at once)", j5["stamp"] == j4["stamp"] and j5.get("finished"), j5)
 
+    # two screens on the testing page (the toy, a phone) that play different sounds: they share one test,
+    # in a sound both play, and a page following a test another screen started only joins it (409 if it
+    # can't play it), so they never start it over for each other (it did, again and again)
+    toy_ = {"file": "video.mp4", "speed": 300, "audio": ["opus", "mp3"]}
+    phone = dict(toy_, audio=["mp4", "mp3"])
+    _, a, _ = start(dict(toy_, restart=True))
+    _, b, _ = start(phone)
+    _, a2, _ = start(dict(toy_, join=True))
+    _, b2, _ = start(phone)
+    st, c, _ = start(dict(toy_, kind="mpeg1", join=True))
+    now = toy.get("/yt/api/test")[1]
+    remembered = json.load(open(os.path.join(root, "state", "test-toy.json")))
+    check("two screens playing different sounds share the test (MP3: both play it), never starting it over "
+          "for each other; one that can't play it is told so",
+          b["stamp"] != a["stamp"] and a2["stamp"] == b["stamp"] and b2["stamp"] == b["stamp"] and st == 409
+          and "Another screen" in c.get("error", "") and now["stamp"] == b["stamp"] and remembered["audio"] == ["mp3"],
+          ([x.get("stamp") for x in (a, b, a2, b2, now)], st, c, remembered))
+
+    # a file with nothing in it yet (ffmpeg holds back a recording's first seconds, up to 10 s, while one of
+    # its streams has nothing): waited for, however long it is unchanged, not "ffprobe failed"
+    held = os.path.join(tdir, "held.mkv")
+    open(held, "wb").close()
+    os.utime(held, (time.time() - 30, time.time() - 30))
+    start({"file": "held.mkv"})
+    time.sleep(3)
+    x = toy.get("/yt/api/test")[1]
+    shutil.copy(os.path.join(tdir, "picture only.mkv"), held)  # then it comes
+    y = finish()
+    check("a file with nothing in it yet: waited for, not an error; then converted",
+          x.get("state") == "waiting" and "nothing written" in (x.get("wait") or "") and y.get("finished")
+          and "held.mkv" in y["source"][0], (x, y))
+
     # 6. a YouTube tap cancels a test; the test's status then says so
     st, j, _ = start({"file": "video.mp4", "speed": 50})
     toy.req("POST", "/yt/api/play", {"id": "testcancel1", "kind": "h264", "audio": ["opus", "mp3"]})

@@ -541,6 +541,36 @@ async function followPlayback(toy, label, backend, ended, live, from) {
     /behind the converted picture/.test(dbg3) && !(await toy7.isVisible('#errorcard')), dbg3);
   await followPlayback(toy7, 'empty sound track, cam3.mkv', 'webcodecs', ended, true, from3 + 1);
   cam3.kill();
+
+  // (the two started it over for each other again and again, never playing)
+  console.log('two screens on the testing page, one without Opus (a phone): one conversion, both play');
+  const ctx8 = await browser.newContext({ viewport: { width: 1024, height: 600 }, hasTouch: true });
+  const phone8 = await ctx8.newPage();
+  await phone8.addInitScript(() => {
+    const can = HTMLMediaElement.prototype.canPlayType;
+    HTMLMediaElement.prototype.canPlayType = function (t) { return /opus/.test(t) ? '' : can.call(this, t); };
+  });
+  phone8.on('pageerror', (e) => errors.push('phone8: ' + e));
+  await phone8.goto(base + '?test');
+  await phone8.waitForTimeout(3000);
+  const cam4 = recordTo('cam4.mkv');
+  const builds = new Set(), t8 = Date.now();
+  let both = false;
+  while (!both && Date.now() - t8 < 30000) {
+    const st = await toy7.evaluate(() => fetch('yt/api/test').then((r) => r.json()));
+    if (st.file === 'cam4.mkv') builds.add(st.stamp);
+    const on = await Promise.all([toy7, phone8].map((p) => p.evaluate(() => {
+      const pl = window.TStreamApp && window.TStreamApp.player;
+      return !!pl && pl.state === 'playing' && pl.currentTime > 4 &&
+        /source {3}cam4\.mkv/.test(document.getElementById('debugtext').textContent);
+    })));
+    both = on[0] && on[1];
+    await toy7.waitForTimeout(300);
+  }
+  check('... ' + builds.size + ' conversion(s) of the new recording, and both screens play it', both && builds.size <= 2,
+    [...builds].join(' '));
+  cam4.kill();
+  await ctx8.close();
   setWatch(false);
   await toy7.close();
   await toy5.close();

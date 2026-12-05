@@ -224,15 +224,29 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   hourly update takes it alone, so yt-dlp is never replaced mid-run.
 - **Testing page:** the toy page with `?test` (see the README) is
   `TestBuild`, a `Build` that skips yt-dlp: `POST /yt/api/test {file, sound,
-  kind, audio, speed, title, yt, thumb, restart}` (`X-TStream` header) takes a file
+  kind, audio, speed, title, yt, thumb, restart, join}` (`X-TStream` header) takes a file
   from `ROOT/test/` (a bare name, nothing hidden; without one, the one the
   watcher below saw arrive last, else the newest file with a video
   extension that has a picture or can't be read yet; none is a 404 with
   `novideo`, and the page asks again every 2 s; a missing name is a 404
   whose `files` lists the videos there, newest first, for the page to offer
-  as buttons). The same file (same inode), kind and settings, with formats
-  the page can play, joins the running or finished build instead of
-  starting over (`joinable`), unless `restart`. Otherwise it runs the same
+  as buttons). The same file (same inode), kind and settings
+  (`same_test`) joins the running or finished build instead of starting
+  over, unless `restart`, if the page can play its sound (`plays_on`: the
+  format it has, or until that is decided every format it may choose).
+  If the page can't, the build starts over in the formats both screens
+  play (MP3 at least), which the watcher then also uses: two screens on
+  the testing page (the toy and a phone) used to start it over for each
+  other again and again, each one's start a new build for the other to
+  follow and start over. A page that sees the build change to another one
+  of the same file (another screen started it, not the watcher) asks with
+  `join`: that only joins, and is a 409 when it can't play it (the page
+  then says so, and still follows the next video that arrives). A file
+  that is empty is waited for however long it is unchanged ("nothing
+  written to it yet"): ffmpeg holds a recording's first seconds back (up
+  to 10 s) while one of its streams has nothing yet, so a recording with
+  an empty sound track was 10 s of nothing and then "ffprobe failed".
+  Otherwise it runs the same
   `_convert` (ffmpeg, `cvs.packetize`, growing manifest, `ready` at 2
   segments) and `_sound_file` into `site/media/yt/_test/<stamp>/`. With
   `speed` a copier process writes the file at that many KB/s and the feeder
@@ -408,6 +422,8 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # the live sound from a later place in step with the whole file (Opus, MP3),
                         # 2 s segments, recorded/level; no name: the newest video; a missing one
                         # lists the videos; the same test again joins it, restart starts over;
+                        # two screens with different sounds share it (MP3), join-only is a 409 when
+                        # it can't play; an empty file is waited for, not an error;
                         # the watcher: only the newest video stays, a recording arriving starts at
                         # once and the page joins it, a sound arriving changes nothing
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
@@ -419,7 +435,8 @@ tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while conve
                         # recorded, a reload joins it near its end (MP3), then seeks with the
                         # finished sound; a missing file's list (one tap plays one), a page loaded
                         # again and again waits for a tap; the watched folder: plain ?test waits, a
-                        # recording plays by itself a few seconds behind, the next replaces it
+                        # recording plays by itself a few seconds behind, the next replaces it; two
+                        # screens (one without Opus) on ?test: one conversion, both play it
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

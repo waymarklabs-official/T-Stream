@@ -1516,6 +1516,26 @@ def _youtube_route(self, method, api, u):
         d = self.json_body()
         audio = d.get("audio") if isinstance(d.get("audio"), list) else []
         return self.send(200, yt.play(str(d.get("id", "")), str(d.get("kind", "")), [str(a) for a in audio]))
+    if api == "test" and method == "GET":
+        return self.send(200, yt.test_status())
+    if api == "test" and method == "POST":  # the testing page: a file from ROOT/test/
+        if self.headers.get("X-TStream") != "1":
+            raise Http(403, "missing header")
+        d = self.json_body()
+
+        def video_id(name):
+            s = str(d.get(name) or "").strip()
+            vid = None if not s else s if YT_ID.match(s) else youtube_ids(s)[0]
+            if s and not vid:
+                raise Http(400, "%s=%s is not a YouTube video or link." % (name, s[:100]))
+            return vid
+
+        thumb = str(d.get("thumb") or "").strip()
+        thumb_file = thumb if os.path.splitext(thumb)[1].lower() in ytplay.IMAGE_EXTS else None
+        audio = d.get("audio") if isinstance(d.get("audio"), list) else []
+        return self.send(200, yt.test(str(d.get("file") or ""), str(d.get("sound") or ""), str(d.get("kind", "")),
+                                      [str(a) for a in audio], d.get("speed"), str(d.get("title") or ""),
+                                      video_id("yt"), thumb_file, None if thumb_file else video_id("thumb")))
     raise Http(404, "not found")
 
 

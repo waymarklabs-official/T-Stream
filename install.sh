@@ -222,6 +222,11 @@ mkdir -p "$ROOT/yt-dlp"   # $ROOT is root's, so the owner can't make it
 if [ "$(stat -c %U "$ROOT/yt-dlp")" != "$OWNER" ]; then
   chown -R "$OWNER": "$ROOT/yt-dlp"
 fi
+# the testing page's videos (the toy page with ?test): the owner copies them in
+mkdir -p "$ROOT/test"
+if [ "$(stat -c %U "$ROOT/test")" != "$OWNER" ]; then
+  chown "$OWNER": "$ROOT/test"
+fi
 systemctl daemon-reload
 systemctl enable tstream-add.service >/dev/null 2>&1 || true
 systemctl restart tstream-add.service || warn "the add-videos page did not start (journalctl -u tstream-add)"

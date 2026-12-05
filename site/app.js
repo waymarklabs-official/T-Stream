@@ -35,6 +35,7 @@
   var YT = '\u0001youtube'; // the category select's YouTube entry
   var yt = { info: null, view: store.get('ytview', 'home'), query: '', items: null, shown: '', token: 0,
              prepToken: 0, prepTimer: 0, byId: {}, kind: null };
+  var testMode = Object.prototype.hasOwnProperty.call(params, 'test'); // the testing page, see startTest
 
   function fmt(t) {
     t = Math.max(0, Math.floor(t || 0));
@@ -374,6 +375,76 @@
     });
   }
 
+  // ----------------------------------------------------- testing page ---
+  // The toy page with ?test plays ROOT/test/video.mp4 on the Pi (or
+  // ?test=<file there>) through the same convert-while-playing path as a
+  // YouTube video. Also: title=..., yt=<YouTube video or link> (its title
+  // and picture), thumb=<picture file there, or a YouTube video>,
+  // audio=<sound file there>, speed=<KB/s the picture arrives at, like a
+  // download>, backend=mpeg1, debug=0.
+  function startTest() {
+    var file = params.test || 'video.mp4';
+    var item = { id: 'yt-test', test: true, title: params.title || file, duration: 0, thumb: '', manifest: null };
+    showPlayerScreen(item);
+    $('poster').removeAttribute('src');
+    $('poster').hidden = true;
+    if (params.debug !== '0') $('debug').hidden = false;
+    showPrep(0, 'Converting ' + file + '...');
+    var token = ++yt.prepToken, misses = 0;
+    function alive() { return token === yt.prepToken && current === item; }
+    function follow(s) {
+      if (!alive()) return;
+      misses = 0;
+      item.testStatus = s;
+      if (s.title && s.title !== item.title) {
+        item.title = s.title;
+        $('title').textContent = s.title;
+      }
+      if (s.thumb && s.thumb !== item.thumb) {
+        item.thumb = s.thumb;
+        $('poster').src = s.thumb;
+        if (!player || !player.stats().drawn) $('poster').hidden = false;
+      }
+      if (s.duration) item.duration = s.duration;
+      if (s.state === 'failed') return prepFailed(s.error || 'It could not be converted.');
+      if (s.state === 'none') return prepFailed('Another video was started on the video box.');
+      if (s.state !== 'ready') {
+        showPrep(s.pct || 0, (s.state === 'downloading' ? 'Feeding ' : 'Converting ') + (s.file || file) + '...');
+      } else if (!player) {
+        $('prep').hidden = true;
+        item.manifest = s.manifest;
+        createPlayer(item);
+      }
+      if (!s.finished) yt.prepTimer = setTimeout(poll, player ? 2000 : 500); // the numbers in the debug box
+    }
+    function poll() {
+      if (alive()) ytApi('GET', 'yt/api/test').then(follow, function (err) {
+        if (!alive()) return;
+        if (err.status === 0 && ++misses < 8) { yt.prepTimer = setTimeout(poll, 1500); return; }
+        prepFailed(err.message);
+      });
+    }
+    ytKind.then(function (kind) {
+      if (!alive()) return;
+      ytApi('POST', 'yt/api/test', {
+        file: file, sound: params.audio || '', kind: kind, audio: ytAudio(), speed: +params.speed || 0,
+        title: params.title || '', yt: params.yt || '', thumb: params.thumb || ''
+      }).then(follow, function (err) { if (alive()) prepFailed(err.message); });
+    });
+  }
+
+  function testLines(t) {
+    var out = [], src = t.source || [];
+    for (var i = 0; i < src.length; i++) out.push((i ? '         ' : 'source   ') + src[i]);
+    var conv = t.converted || 0, took = Math.max(0.1, t.elapsed || 0);
+    out.push('convert  ' + (t.finished ? 'finished' : t.state) + '   ' + (t.segments || 0) + ' segments, ' +
+      conv.toFixed(1) + ' of ' + (t.duration || 0).toFixed(1) + ' s in ' + took.toFixed(1) + ' s (' +
+      (conv / took).toFixed(2) + 'x realtime)');
+    out.push('         playable after ' + (t.readyAfter == null ? '-' : t.readyAfter.toFixed(1) + ' s') +
+      '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : 'all at once'));
+    return out;
+  }
+
   function showPrep(pct, text) {
     $('prep').hidden = false;
     $('spinner').hidden = false;
@@ -436,6 +507,10 @@
   }
 
   function route() {
+    if (testMode && location.hash === '#/test') {
+      if (!current || current.id !== 'yt-test') startTest();
+      return;
+    }
     var y = /^#\/yt\/([\w-]{11})$/.exec(location.hash);
     if (y) {
       if (!current || current.id !== 'yt-' + y[1]) startYouTube(y[1]);
@@ -477,7 +552,7 @@
   }
 
   function savePos() {
-    if (!player || !current || player.state === 'error' || player.state === 'loading') return;
+    if (!player || !current || current.test || player.state === 'error' || player.state === 'loading') return;
     var t = player.currentTime;
     if (t > 0) store.set('pos.' + current.id, Math.round(t));
   }
@@ -525,6 +600,7 @@
   }
 
   function onEnded() {
+    if (current && current.test) return; // the testing page stays (controls on, scrub back)
     if (current) store.del('pos.' + current.id);
     goHome();
   }
@@ -568,7 +644,7 @@
       onEnded: onEnded
     });
     player = p;
-    var pos = store.get('pos.' + item.id, 0);
+    var pos = item.test ? 0 : store.get('pos.' + item.id, 0);
     var start = pos > 10 && pos < item.duration - 30 ? pos : 0;
     p.load(item.manifest, start).then(function () {
       // not if the screen went off or Home was pressed while loading
@@ -576,7 +652,7 @@
     }, noop);
 
     timers.save = setInterval(function () { if (player && player.state === 'playing') savePos(); }, 5000);
-    if (params.debug === '1') $('debug').hidden = false;
+    if (params.debug === '1' || (item.test && params.debug !== '0')) $('debug').hidden = false;
     updateUI();
   }
 
@@ -610,7 +686,10 @@
       $('elapsed').textContent = fmt(t);
     }
     $('total').textContent = fmt(d);
-    if (!player) return;
+    if (!player) {
+      if (current && current.test && !$('debug').hidden) renderDebug(null);
+      return;
+    }
     // still converting (YouTube): the part that can play is the lighter one
     var avail = player.growing && d ? Math.min(100, player.availableEnd() / d * 100) : 100;
     scrub.style.setProperty('--avail', avail.toFixed(1) + '%');
@@ -620,7 +699,7 @@
   }
 
   function renderDebug(s) {
-    var lines = [
+    var lines = !s ? [] : [
       'backend  ' + s.backend + '  (' + s.detail + ')',
       'codec    ' + s.codec,
       'audio    ' + s.audio,
@@ -634,8 +713,13 @@
       'page     ' + location.protocol + ' secure=' + !!window.isSecureContext + '  ' + window.innerWidth + 'x' +
         window.innerHeight + ' @' + (window.devicePixelRatio || 1)
     ];
-    if (s.switchedFrom) lines.push('fallback switched from ' + s.switchedFrom);
-    if (s.lastError) lines.push('error    ' + s.lastError);
+    if (s && s.switchedFrom) lines.push('fallback switched from ' + s.switchedFrom);
+    if (s && s.lastError) lines.push('error    ' + s.lastError);
+    if (s && s.growing) {
+      lines.push('growing  ' + s.availableEnd.toFixed(1) + ' s playable' +
+        (player && player.edgeWait ? ', waiting at the edge for more' : ''));
+    }
+    if (current && current.testStatus) lines = lines.concat(testLines(current.testStatus));
     $('debugtext').textContent = lines.join('\n');
   }
 
@@ -752,6 +836,17 @@
     if (!current && catalog && !document.hidden && Date.now() - lastTouch > 30000) loadCatalog();
   }, 60000);
 
+  if (testMode) {
+    location.replace('#/test');
+    // A page can't go full screen (or always start sound) by itself: the
+    // first tap or key does.
+    var firstTap = function () {
+      ['click', 'touchend', 'keydown'].forEach(function (t) { document.removeEventListener(t, firstTap, true); });
+      if (!player) unlockAudio();
+      goFullscreen();
+    };
+    ['click', 'touchend', 'keydown'].forEach(function (t) { document.addEventListener(t, firstTap, true); });
+  }
   loadYtInfo().then(loadCatalog).then(route);
 
   window.TStreamApp = { get player() { return player; }, store: store };

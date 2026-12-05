@@ -198,7 +198,10 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
      CVS1 segments as they come.
   4. A sound thread waits for the sound download and copies it as is: Opus
      from WebM into Ogg (`-c:a copy -f ogg`, the library's own format), AAC
-     `.m4a` moved; MP3 only when the toy takes neither.
+     `.m4a` moved; MP3 only when the toy takes neither. A single file with
+     both (YouTube's fallback format) gets its sound once it is all there,
+     by `_sound_file`: ffprobe, then Opus or AAC copied, else MP3, and
+     silence (`anullsrc`) for a file without sound.
   5. Every segment rewrites `manifest.json` with `"growing": true`; the build
      reports `ready` once the sound and 2 segments (8 s) are there. The last
      write has `"growing": false` and the real duration.
@@ -217,6 +220,24 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   disappears (404) or belongs to another build.
 - **yt-dlp lock:** an `RWLock`: list reads, downloads and builds share it; the
   hourly update takes it alone, so yt-dlp is never replaced mid-run.
+- **Testing page:** the toy page with `?test` (see the README) is
+  `TestBuild`, a `Build` that skips yt-dlp: `POST /yt/api/test {file, sound,
+  kind, audio, speed, title, yt, thumb}` (`X-TStream` header) takes a file
+  from `ROOT/test/` (a bare name, nothing hidden) and runs the same
+  `_convert` (ffmpeg, `cvs.packetize`, growing manifest, `ready` at 2
+  segments) and `_sound_file` into `site/media/yt/_test/<stamp>/`. With
+  `speed` a copier process writes the file at that many KB/s and the feeder
+  follows it, as it follows a download; an MP4 with its index at the end is
+  first rewritten as fragmented MP4 (`-c copy`), since nothing can read it
+  while it grows. Without `speed` ffmpeg reads the file itself. It takes the
+  one build slot (a test cancels a YouTube build and the other way round),
+  writes no cache entry (not in Watched), and removes the last test's files
+  when it starts and at service start. The title comes from `title`, else
+  YouTube's oEmbed for `yt` (`TSTREAM_YT_OEMBED` overrides the URL in tests),
+  else the file name. The picture comes from `thumb` (a picture in the folder,
+  or a YouTube video), else `yt`'s, else `<name>.jpg` or `thumb.jpg` in the
+  folder, else `prep.make_thumb`. `GET /yt/api/test` adds the timings and the
+  source's streams for the page's debug box.
 
 ## How prep runs FFmpeg
 
@@ -282,9 +303,12 @@ tools/e2e-add.sh        # the page at phone size through Caddy (spare ports): pa
                         # toy picks it up by itself, removal, share target, Funnel port can't reach /add/
 tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, frame-counter video): lists,
                         # sign-in, play-now states, every frame + beep of the result, Opus/AAC/MP3,
-                        # cache + eviction, cancel, quick taps A-B-A, offline, expired sign-in
+                        # cache + eviction, cancel, quick taps A-B-A, offline, expired sign-in;
+                        # testing page: MP4 with its index last fed slowly, AAC/Opus/MP3/silence,
+                        # sound from another file, titles and pictures, bad names
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
-                        # every frame and sync checked, cache replay, search, Watched, offline, Funnel
+                        # every frame and sync checked, cache replay, search, Watched, offline, Funnel;
+                        # the testing page (?test) the same way, full screen on the first tap
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

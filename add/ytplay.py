@@ -18,6 +18,9 @@ A tapped video:
      there; its player waits at the conversion edge if it ever catches up.
 Converted videos stay in site/media/yt/<kind>/<id>/ as a cache; the least
 recently watched go first when it grows past its size limit.
+
+The testing page (the toy page with ?test, see TestBuild) puts a file from
+ROOT/test/ through the same conversion, into site/media/yt/_test/.
 """
 
 import json
@@ -25,12 +28,15 @@ import os
 import re
 import secrets
 import shutil
+import struct
 import subprocess
+import sys
 import tempfile
 import threading
 import time
+import urllib.parse
 import urllib.request
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from fractions import Fraction
 
 YT_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
@@ -50,6 +56,8 @@ AUDIO = {  # what the toy can play -> how YouTube's sound is kept (no re-encodin
     "mp4": {"ext": ".m4a", "mime": 'audio/mp4; codecs="mp4a.40.2"', "sort": "aac", "src_ext": ("m4a", "mp4")},
 }
 AUDIO_NAMES = ("opus", "mp4", "mp3")
+TEST_NAME = re.compile(r"^[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,200}$")  # a file right in ROOT/test/
+IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 class RWLock:
@@ -104,9 +112,11 @@ class YouTube:
         self.thumbs = os.path.join(app.state, "yt-thumbs")
         self.cookies = os.path.join(app.state, "youtube-cookies.txt")
         self.index_path = os.path.join(app.state, "yt-cache.json")
+        self.test_dir = os.path.join(app.root, "test")
         for d in (self.dir, self.thumbs):
             os.makedirs(d, exist_ok=True)
         shutil.rmtree(self.work, ignore_errors=True)  # a restart interrupted these
+        shutil.rmtree(os.path.join(self.dir, "_test"), ignore_errors=True)
         os.makedirs(self.work, exist_ok=True)
         self.lock = threading.Lock()
         self.cache = self.app_read(self.index_path, {})
@@ -388,6 +398,64 @@ class YouTube:
             raise self.Http(507, "The Pi's memory card is too full for this video. Remove some videos from the "
                             "toy (Add videos page, On the toy).")
 
+    # ------------------------------------------------------------ testing ---
+    def test(self, name, sound, kind, audio_ok, speed=0, title="", yt_id=None, thumb_file=None, thumb_id=None):
+        """The testing page: converts ROOT/test/<name> exactly like a tapped
+        YouTube video (it takes the one conversion slot) and returns its
+        status. sound: another file there to use as the sound; speed: KB/s to
+        feed the picture at, like a download (0: all of it at once); yt_id: a
+        YouTube video whose title and picture to show."""
+        if kind not in KINDS:
+            raise self.Http(400, "bad kind")
+        audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
+        path = self._test_file(name or "video.mp4")
+        sound_path = self._test_file(sound) if sound else None
+        if thumb_file:
+            if os.path.splitext(thumb_file)[1].lower() not in IMAGE_EXTS:
+                raise self.Http(400, "The picture must be a .jpg, .png or .webp file.")
+            self._test_file(thumb_file)
+        try:
+            speed = float(speed or 0)
+        except (TypeError, ValueError):
+            raise self.Http(400, "speed is KB per second, e.g. 300")
+        b = TestBuild(self, kind, audio_ok, path, sound_path, max(0.0, speed), clean_query(title), yt_id,
+                      thumb_file, thumb_id)
+        with self.lock:
+            old = self.build
+            if old and old.state not in ("done", "failed"):
+                old.cancel()
+            self.build = b
+        b.start()
+        return b.status()
+
+    def test_status(self):
+        with self.lock:
+            b = self.build
+        return b.status() if isinstance(b, TestBuild) else {"state": "none"}
+
+    def _test_file(self, name):
+        name = str(name)
+        if not TEST_NAME.match(name):
+            raise self.Http(400, "%r is not the name of a file in %s." % (name[:100], self.test_dir))
+        path = os.path.join(self.test_dir, name)
+        if os.path.isfile(path):
+            return path
+        try:
+            there = sorted(n for n in os.listdir(self.test_dir) if not n.startswith("."))
+        except OSError:
+            raise self.Http(404, "%s doesn't exist on the Pi yet (tstream update makes it)." % self.test_dir)
+        raise self.Http(404, "There is no %s in %s on the Pi. %s" % (
+            name, self.test_dir, "It has: %s." % ", ".join(there[:30]) if there else "It is empty."))
+
+    def oembed(self, vid):
+        """A YouTube video's title and channel, quickly (no yt-dlp)."""
+        base = os.environ.get("TSTREAM_YT_OEMBED") or "https://www.youtube.com/oembed"
+        url = base + "?" + urllib.parse.urlencode({"format": "json", "url": "https://www.youtube.com/watch?v=" + vid})
+        req = urllib.request.Request(url, headers={"User-Agent": "T-Stream"})
+        with urllib.request.urlopen(req, timeout=15) as r:
+            j = json.loads(r.read(256 * 1024).decode("utf-8", "replace"))
+        return str(j.get("title") or "")[:200], str(j.get("author_name") or "")[:100]
+
 
 def dir_bytes(path):
     total = 0
@@ -402,6 +470,8 @@ def dir_bytes(path):
 
 class Build:
     """One YouTube video converted for one toy while it plays."""
+
+    uses_ytdlp = True
 
     def __init__(self, yt, vid, kind, audio_ok):
         self.yt = yt
@@ -426,6 +496,9 @@ class Build:
         self.plock = threading.Lock()
         self.mlock = threading.Lock()   # manifest writes (picture and sound threads)
         self.first_error = None
+        self.yt_id = vid
+        self.t0 = time.time()
+        self.t_ready = None
 
     def status(self):
         s = {"state": self.state, "pct": self.pct, "title": self.title}
@@ -474,7 +547,8 @@ class Build:
                 self._clear()
                 os.makedirs(self.work)
                 try:
-                    with self.app.ytdlp_lock.shared():  # no yt-dlp update in the middle
+                    # no yt-dlp update in the middle
+                    with self.app.ytdlp_lock.shared() if self.uses_ytdlp else nullcontext():
                         self._run()
                     return
                 except YtdlpError as e:
@@ -565,27 +639,48 @@ class Build:
         if sound is not None:
             aproc, alog = download(sound, "audio")
         vpath = os.path.join(self.work, "video.%s" % video.get("ext", "mp4"))
-        os.makedirs(os.path.join(self.out, self.stamp, self.kind), exist_ok=True)
-        sounder = threading.Thread(target=self._sound_worker, args=(aproc, alog, sound, vproc, vpath),
-                                   daemon=True)
-        sounder.start()
 
-        # 3. convert the picture while it downloads
-        src_fps = Fraction(str(video.get("fps") or 30)).limit_denominator(1001)
+        def dl_error():
+            vlog.seek(0)
+            return YtdlpError(vlog.read())
+
+        # 3. convert the picture while it downloads, and the sound once it is here
+        self._convert(vpath, vproc, dl_error, video.get("filesize") or video.get("filesize_approx") or 0,
+                      Fraction(str(video.get("fps") or 30)).limit_denominator(1001),
+                      lambda: self._sound(aproc, alog, sound, vproc, vpath))
+        with self.yt.lock:
+            self.yt.cache[self.key] = {"title": self.title, "channel": self.channel,
+                                       "duration": round(self.track["duration"], 3), "audio": self.audio["format"],
+                                       "bytes": dir_bytes(self.out), "complete": True,
+                                       "last": int(time.time()), "v": self.stamp}
+        self.yt.save_cache()
+        self.state, self.pct = "done", 100
+
+    def _convert(self, vpath, dl, dl_error, expected, src_fps, sound):
+        """Converts the picture into segments, each published as soon as it
+        exists, while `dl` (a process; None for a complete file) may still be
+        writing vpath; sound() puts the sound next to it on its own thread
+        meanwhile. Sets self.track to the finished track."""
+        prep = self.app.prep
+        cfg = self.app.config()
+        vdir = os.path.join(self.out, self.stamp, self.kind)
+        os.makedirs(vdir, exist_ok=True)
+        sounder = threading.Thread(target=self._sound_worker, args=(sound,), daemon=True)
+        sounder.start()
         fps = prep.choose_fps(src_fps, cfg["maxFps"])
         gop = prep.keyframe_interval(cfg, fps)
         # "PTS": no shift; YouTube's picture and sound both start at 0, and
         # the fps filter starts the picture at exactly 0
         chain = prep.video_chain("0:v:0", "PTS", cfg, fps)
         errf = tempfile.TemporaryFile()
-        ff = self._spawn(prep.FF_HEAD + ["-i", "pipe:0", "-filter_complex", chain + "[v]", "-map", "[v]",
-                                         "-an", "-sn", "-dn"] + prep.NO_META
+        ff = self._spawn(prep.FF_HEAD + ["-i", "pipe:0" if dl else vpath, "-filter_complex", chain + "[v]",
+                                         "-map", "[v]", "-an", "-sn", "-dn"] + prep.NO_META
                          + prep.video_codec_args(self.kind, cfg, gop) + ["-f", "matroska", "pipe:1"],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=errf)
-        expected = video.get("filesize") or video.get("filesize_approx") or 0
-        feeder = threading.Thread(target=self._feed, args=(vpath, vproc, ff, expected), daemon=True)
-        feeder.start()
-        vdir = os.path.join(self.out, self.stamp, self.kind)
+                         stdin=subprocess.PIPE if dl else subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=errf)
+        feeder = None
+        if dl is not None:
+            feeder = threading.Thread(target=self._feed, args=(vpath, dl, ff, expected), daemon=True)
+            feeder.start()
         total_segments = max(1, int(self.duration // float(cfg["segmentSeconds"])))
 
         def segment_done(track):
@@ -600,22 +695,27 @@ class Build:
             track = prep.cvs.packetize(ff.stdout, vdir, self.kind, fps, float(cfg["segmentSeconds"]),
                                        log=self.app.log, fmt="matroska", on_segment=segment_done)
         except Exception as e:
-            if vproc.poll() is not None and vproc.returncode != 0:  # the download failed first
-                vlog.seek(0)
-                e = YtdlpError(vlog.read())
+            if dl is not None and dl.poll() is not None and dl.returncode != 0:  # the download failed first
+                e = dl_error()
             elif not isinstance(e, YtdlpError):
-                e = RuntimeError("Converting failed: %s" % e)
+                try:  # ffmpeg stopping is what usually ends the frames early: its words say why
+                    ff.wait(timeout=1)
+                except subprocess.TimeoutExpired:
+                    pass
+                errf.seek(0)
+                err = errf.read().decode("utf-8", "replace").strip()
+                e = RuntimeError("Converting failed: %s" % ((err if ff.returncode and err else str(e))[-300:]))
             self._fail(e)
         ff.wait()
-        feeder.join()
+        if feeder is not None:
+            feeder.join()
         sounder.join()  # the sound may still be downloading
         if self.cancelled:
             raise RuntimeError("cancelled")
         if self.first_error is not None:
             raise self.first_error
-        if vproc.wait() != 0:
-            vlog.seek(0)
-            raise YtdlpError(vlog.read())
+        if dl is not None and dl.wait() != 0:
+            raise dl_error()
         if ff.returncode != 0:
             errf.seek(0)
             raise RuntimeError("Converting failed: %s" % errf.read().decode("utf-8", "replace")[-300:])
@@ -624,13 +724,6 @@ class Build:
         track["dir"] = "%s/%s" % (self.stamp, self.kind)
         self.track = track
         self._publish(growing=False)
-        with self.yt.lock:
-            self.yt.cache[self.key] = {"title": self.title, "channel": self.channel,
-                                       "duration": round(self.track["duration"], 3), "audio": self.audio["format"],
-                                       "bytes": dir_bytes(self.out), "complete": True,
-                                       "last": int(time.time()), "v": self.stamp}
-        self.yt.save_cache()
-        self.state, self.pct = "done", 100
 
     def _feed(self, path, dl, ff, expected):
         """Hands ffmpeg the picture as it downloads (yt-dlp writes it in order)."""
@@ -667,9 +760,9 @@ class Build:
             except OSError:
                 pass
 
-    def _sound_worker(self, aproc, alog, fmt, vproc, vpath):
+    def _sound_worker(self, sound):
         try:
-            self._sound(aproc, alog, fmt, vproc, vpath)
+            sound()
             self._publish(growing=True)
         except Exception as e:
             self._fail(e)
@@ -699,18 +792,40 @@ class Build:
             if vproc.wait() != 0:
                 return  # the picture's thread reports this
             src = vpath
-        dest = os.path.join(self.out, self.stamp, "audio.mp3")
-        self._ffmpeg(["-i", src, "-vn", "-sn", "-dn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame",
-                      "-b:a", self.app.config()["mp3Bitrate"], dest])
-        self.audio = {"format": "mp3", "src": "%s/audio.mp3" % self.stamp, "mime": "audio/mpeg",
-                      "duration": self.duration}
+        self._sound_file(src, mp3_only=aproc is not None)
 
-    def _ffmpeg(self, args):
+    def _sound_file(self, src, mp3_only=False):
+        """The sound of a complete file next to the picture: copied when the
+        toy plays its codec (Opus into Ogg, AAC into .m4a), else as MP3;
+        silence for a file without sound (the sound is the player's clock)."""
+        prep = self.app.prep
+        info = prep.probe(src)
+        a = next((st for st in info.get("streams", []) if st.get("codec_type") == "audio"), None)
+        base = os.path.join(self.out, self.stamp, "audio")
+        duration = (prep.source_duration(info, src) if a else None) or self.duration
+        codec = (a or {}).get("codec_name")
+        for name, c in (() if mp3_only else (("opus", "opus"), ("mp4", "aac"))):
+            if codec == c and name in self.audio_ok:
+                fmt = AUDIO[name]
+                self._ffmpeg(["-i", src, "-map", "0:a:0", "-vn", "-sn", "-dn", "-c:a", "copy"]
+                             + (fmt.get("copy") or ["-movflags", "+faststart"]) + [base + fmt["ext"]])
+                self.audio = {"format": name, "src": "%s/audio%s" % (self.stamp, fmt["ext"]), "mime": fmt["mime"],
+                              "duration": duration}
+                return
+        if a is None:
+            inp = ["-f", "lavfi", "-t", "%.3f" % self.duration, "-i", "anullsrc=r=44100:cl=stereo"]
+        else:
+            inp = ["-i", src, "-map", "0:a:0"]
+        self._ffmpeg(inp + ["-vn", "-sn", "-dn", "-ac", "2", "-ar", "44100", "-c:a", "libmp3lame",
+                            "-b:a", self.app.config()["mp3Bitrate"], base + ".mp3"])
+        self.audio = {"format": "mp3", "src": "%s/audio.mp3" % self.stamp, "mime": "audio/mpeg", "duration": duration}
+
+    def _ffmpeg(self, args, what="the sound"):
         p = self._spawn(self.app.prep.FF_HEAD + args[:-1] + self.app.prep.NO_META + args[-1:],
                         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
         _, err = p.communicate()
         if p.returncode != 0:
-            raise RuntimeError("Converting the sound failed: %s" % err.decode("utf-8", "replace")[-300:])
+            raise RuntimeError("Converting %s failed: %s" % (what, err.decode("utf-8", "replace")[-300:]))
 
     def _publish(self, growing):
         """Writes manifest.json; the toy may start once sound and the first
@@ -733,7 +848,7 @@ class Build:
             "thumb": None,
             "live": False,
             "growing": growing,
-            "youtube": self.vid,
+            "youtube": self.yt_id,
         }
         path = os.path.join(self.out, "manifest.json")
         tmp = "%s.%s.tmp" % (path, self.stamp)
@@ -743,8 +858,209 @@ class Build:
         if self.state in ("starting", "downloading", "converting") and \
                 (len(self.track["segments"]) >= READY_SEGMENTS or not growing):
             self.state = "ready"
+            self.t_ready = time.time() - self.t0
         elif self.state == "downloading":
             self.state = "converting"
+
+
+# Copies a file at a set speed (KB/s), like a download: the testing page's
+# picture then arrives the way YouTube's does.
+COPIER = r"""
+import sys, time
+src, dst, rate = sys.argv[1], sys.argv[2], float(sys.argv[3]) * 1024
+t0, n = time.monotonic(), 0
+with open(src, "rb") as f, open(dst, "wb") as o:
+    while True:
+        b = f.read(16384)
+        if not b:
+            break
+        o.write(b)
+        o.flush()
+        n += len(b)
+        ahead = n / rate - (time.monotonic() - t0)
+        if ahead > 0:
+            time.sleep(ahead)
+"""
+
+
+def moov_last(path):
+    """True for an MP4/MOV with its index after the picture: nothing can
+    read it while it is still arriving."""
+    try:
+        with open(path, "rb") as f:
+            while True:
+                head = f.read(8)
+                if len(head) < 8:
+                    return False
+                size, typ = struct.unpack(">I4s", head)
+                if typ in (b"moov", b"moof"):
+                    return False
+                if typ == b"mdat":
+                    return True
+                if size == 1:
+                    size = struct.unpack(">Q", f.read(8))[0] - 8
+                elif size < 8:
+                    return False
+                f.seek(size - 8, 1)
+    except (OSError, struct.error):
+        return False
+
+
+def describe(name, info):
+    """"clip.mp4: h264 1920x1080 29.97 fps, aac 2 ch 48000 Hz" for the testing page."""
+    parts = []
+    for st in info.get("streams", []):
+        t = st.get("codec_type")
+        if t == "video" and not (st.get("disposition") or {}).get("attached_pic"):
+            r = None
+            for k in ("avg_frame_rate", "r_frame_rate"):
+                try:
+                    r = r or Fraction(st.get(k) or "0")
+                except (ValueError, ZeroDivisionError):
+                    pass
+            parts.append("%s %sx%s %s fps" % (st.get("codec_name"), st.get("width"), st.get("height"),
+                                              "%.4g" % float(r) if r else "?"))
+        elif t == "audio":
+            parts.append("%s %s ch %s Hz" % (st.get("codec_name"), st.get("channels"), st.get("sample_rate")))
+    return "%s: %s" % (name, ", ".join(parts) or "nothing playable")
+
+
+class TestBuild(Build):
+    """The testing page (the toy page with ?test): a file from ROOT/test/
+    through exactly the conversion a tapped YouTube video gets, into
+    site/media/yt/_test/ (the last test only; not in Watched)."""
+
+    uses_ytdlp = False
+
+    def __init__(self, yt, kind, audio_ok, path, sound_path, speed, title, yt_id, thumb_file, thumb_id):
+        Build.__init__(self, yt, "test", kind, audio_ok)
+        self.key = "_test"
+        self.out = os.path.join(yt.dir, "_test")
+        self.path = path
+        self.file = os.path.basename(path)
+        self.sound_path = sound_path
+        self.speed = speed
+        self.title = title
+        self.given_title = bool(title)
+        self.yt_id = yt_id
+        self.thumb_file = thumb_file
+        self.thumb_id = thumb_id
+        self.thumb_url = None
+        self.source = []
+        self.t_done = None
+
+    def status(self):
+        s = Build.status(self)
+        tr = self.track
+        s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
+                 channel=self.channel, thumb=self.thumb_url, duration=self.duration, source=self.source,
+                 speed=self.speed, finished=self.state == "done",
+                 elapsed=round(self.t_done if self.t_done is not None else time.time() - self.t0, 2),
+                 readyAfter=None if self.t_ready is None else round(self.t_ready, 2),
+                 segments=len(tr["segments"]) if tr else 0, converted=round(tr["duration"], 2) if tr else 0)
+        return s
+
+    def _run(self):
+        prep = self.app.prep
+        cfg = self.app.config()
+        if os.path.isdir(self.out):  # the last test's files
+            for n in os.listdir(self.out):
+                if n != self.stamp:
+                    p = os.path.join(self.out, n)
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        try:
+                            os.remove(p)
+                        except OSError:
+                            pass
+        info = prep.probe(self.path)
+        video = next((st for st in info.get("streams", []) if st.get("codec_type") == "video"
+                      and not (st.get("disposition") or {}).get("attached_pic")), None)
+        if video is None:
+            raise RuntimeError("%s has no picture." % self.file)
+        self.duration = prep.source_duration(info, self.path)
+        if not self.duration or self.duration > MAX_SECONDS:
+            raise RuntimeError("This video is too long (over 4 hours) or has no length.")
+        if not self.title:
+            self.title = prep.clean_title(os.path.splitext(self.file)[0])
+        self.source = [describe(self.file, info)]
+        if self.sound_path:
+            self.source.append("sound from " + describe(os.path.basename(self.sound_path), prep.probe(self.sound_path)))
+        for target in (self._title_worker, self._thumb_worker):
+            threading.Thread(target=target, daemon=True).start()
+
+        size = os.path.getsize(self.path)
+        self.yt.make_room(prep.space_needed(dict(cfg, videoTracks=[self.kind]), self.duration, 0)
+                          + (2 * size if self.speed else 0))
+        src_fps = prep.parse_rate(video.get("avg_frame_rate") or "") or prep.parse_rate(video.get("r_frame_rate") or "")
+        sound_src = self.sound_path or self.path
+        sound = lambda: self._sound_file(sound_src)  # noqa: E731
+        if not self.speed:
+            self.state = "converting"
+            self._convert(self.path, None, None, 0, src_fps, sound)
+        else:
+            src = self.path
+            if moov_last(src):  # as YouTube sends it: the index first
+                self.source[0] += " (index at the end: rewritten to stream it)"
+                src = os.path.join(self.work, "remux.mp4")
+                self._ffmpeg(["-i", self.path, "-map", "0:v:0", "-c", "copy", "-movflags",
+                              "frag_keyframe+empty_moov+default_base_moof", "-f", "mp4", src], what="the picture")
+            dest = os.path.join(self.work, "video" + os.path.splitext(src)[1])
+            cerr = tempfile.TemporaryFile()
+            self.state = "downloading"
+            copier = self._spawn([sys.executable, "-c", COPIER, src, dest, "%g" % self.speed],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=cerr)
+
+            def copy_error():
+                cerr.seek(0)
+                return RuntimeError("Copying %s failed: %s" % (self.file, cerr.read().decode("utf-8", "replace")[-300:]))
+
+            self._convert(dest, copier, copy_error, os.path.getsize(src), src_fps, sound)
+        self.t_done = time.time() - self.t0
+        self.state, self.pct = "done", 100
+
+    def _title_worker(self):
+        if not self.yt_id or self.given_title:
+            return
+        try:
+            title, channel = self.yt.oembed(self.yt_id)
+            if title:
+                self.title, self.channel = title, channel
+        except Exception as e:
+            self.app.log("test: no title for YouTube video %s: %s" % (self.yt_id, e))
+
+    def _thumb_worker(self):
+        """Its picture: the one asked for, a YouTube video's, <name>.jpg or
+        thumb.jpg in the test folder, else a frame of the video."""
+        try:
+            d = os.path.join(self.out, self.stamp)
+            os.makedirs(d, exist_ok=True)
+            name = self.thumb_file
+            if not name and not (self.thumb_id or self.yt_id):
+                stem = os.path.splitext(self.file)[0]
+                name = next((n for n in [stem + e for e in IMAGE_EXTS] + ["thumb" + e for e in IMAGE_EXTS]
+                             if os.path.isfile(os.path.join(self.yt.test_dir, n))), None)
+            data, ext = None, ".jpg"
+            if name:
+                ext = os.path.splitext(name)[1].lower().replace(".jpeg", ".jpg")
+                with open(os.path.join(self.yt.test_dir, name), "rb") as f:
+                    data = f.read(5 * 1024 * 1024)
+            elif self.thumb_id or self.yt_id:
+                try:
+                    data = self.yt.thumb(self.thumb_id or self.yt_id)
+                except Exception as e:
+                    self.app.log("test: no YouTube picture for %s: %s" % (self.thumb_id or self.yt_id, e))
+            path = os.path.join(d, "thumb" + ext)
+            if data:
+                with open(path, "wb") as f:
+                    f.write(data)
+            else:
+                self.app.prep.make_thumb(self.path, self.duration, int(self.app.config()["thumbWidth"]), path)
+            if not self.cancelled:
+                self.thumb_url = "media/yt/_test/%s/thumb%s" % (self.stamp, ext)
+        except Exception as e:
+            self.app.log("test: no picture: %s" % e)
 
 
 class YtdlpError(Exception):

@@ -50,6 +50,8 @@ LOGIN_TRIES = 5                    # wrong PINs per address ...
 LOGIN_WINDOW = 300                 # ... per 5 minutes
 LOGIN_TRIES_PIN = 100              # wrong PINs in all, then only `tstream new-pin` helps
 MAX_REQUESTS = 24                  # requests handled at once (slow clients can't use up the Pi)
+MAX_STREAMS = 4                    # endless responses at once (the testing page's live sound)
+STREAM_SECONDS = 3600              # a stream whose player stopped reading this long is closed
 REQUEST_SECONDS = 600              # longest a request may take (an 8 MB piece on a slow link)
 DOWNLOAD_STALL_SECONDS = 600       # yt-dlp printed nothing for this long: stop it
 DOWNLOAD_MAX_SECONDS = 3 * 3600
@@ -1203,6 +1205,7 @@ class App:
 _part_locks = {}
 _part_locks_guard = threading.Lock()
 _request_slots = threading.BoundedSemaphore(MAX_REQUESTS)
+_stream_slots = threading.BoundedSemaphore(MAX_STREAMS)
 HOSTNAME = socket.gethostname().split(".")[0].lower()
 
 
@@ -1302,6 +1305,33 @@ class Handler(BaseHTTPRequestHandler):
         if self.command != "HEAD":
             self.wfile.write(body)
 
+    def stream(self, chunks, ctype):
+        """An endless response, sent as it comes; it ends when the
+        connection closes (HTTP/1.0), like an internet radio station: the
+        testing page's live sound."""
+        if not _stream_slots.acquire(blocking=False):
+            chunks.close()
+            raise Http(503, "Too many live streams at once.")
+        self.release_slot()  # it may last an hour: not one of the request slots
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            self.close_connection = True
+            if self.command == "HEAD":
+                return
+            self.connection.settimeout(STREAM_SECONDS)  # a paused player stops reading
+            for b in chunks:
+                self.wfile.write(b)
+        except OSError:
+            pass  # the player went away (BrokenPipe, reset, timeout)
+        finally:
+            chunks.close()
+            _stream_slots.release()
+
     def read(self, n):
         if time.time() - self.started > REQUEST_SECONDS:
             raise TimeoutError("request took too long")
@@ -1382,9 +1412,15 @@ class Handler(BaseHTTPRequestHandler):
         self.started = time.time()
         if not _request_slots.acquire(blocking=False):
             return self.send(503, {"error": "The Pi is busy; try again in a moment."})
+        self.slot = True
         try:
             self.handle_request(method)
         finally:
+            self.release_slot()
+
+    def release_slot(self):
+        if self.slot:
+            self.slot = False
             _request_slots.release()
 
     def handle_request(self, method):
@@ -1518,6 +1554,12 @@ def _youtube_route(self, method, api, u):
         return self.send(200, yt.play(str(d.get("id", "")), str(d.get("kind", "")), [str(a) for a in audio]))
     if api == "test" and method == "GET":
         return self.send(200, yt.test_status())
+    m = re.match(r"^test/live/([0-9a-f]{8})\.(?:opus|mp3)$", api)
+    if method == "GET" and m:  # its sound while the file is still being written (HEAD too)
+        b = yt.test_live(m.group(1))
+        if b is None:
+            raise Http(404, "Another test has started since.")
+        return self.stream(b.live_chunks(), b.live_mime)
     if api == "test" and method == "POST":  # the testing page: a file from ROOT/test/
         if self.headers.get("X-TStream") != "1":
             raise Http(403, "missing header")

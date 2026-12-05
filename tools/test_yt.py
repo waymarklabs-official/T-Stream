@@ -14,6 +14,7 @@ ROOT/test/ through the same conversion.
 """
 
 import glob
+import http.client
 import http.server
 import json
 import os
@@ -530,7 +531,7 @@ def test_page(toy, root):
     check("thumb=cover.png", j.get("thumb", "").endswith("/thumb.png"), j.get("thumb"))
 
     # 5. files still being written (TSTREAM_TEST_SETTLE=2: done 2 s after the last write)
-    def watch(w, body):
+    def watch(w, body, each=None):
         """Starts a test on a file `w` is still writing; returns every status seen and the manifest's
         "growing" when it first became playable."""
         time.sleep(0.5)
@@ -541,6 +542,8 @@ def test_page(toy, root):
             x = toy.get("/yt/api/test")[1]
             x["writer_done"] = w.poll() is not None
             seen.append(x)
+            if each:
+                each(x)
             if x.get("state") == "ready" and not at_ready:
                 at_ready.update(x, growing=json.load(open(os.path.join(out, "manifest.json")))["growing"])
             return x.get("finished") or x.get("state") == "failed"
@@ -578,6 +581,55 @@ def test_page(toy, root):
     check("then follows it to the end", seen[-1].get("finished") and "still being written" in seen[-1]["source"][0],
           seen[-1])
     check_item(toy, root, "_test", "h264", ".opus")
+
+    # its own sound in a recording (MKV, TS: readable while written; Opus, else MP3):
+    # followed as it is written, the sound encoded as it comes and streamed live.
+    # (The MKV's sound is PCM: AAC's first 21 ms of encoder start-up would
+    # make the MKV muxer start the picture 21 ms late, so not a frame exactly.)
+    for name, args, audio, ext, ctype in (
+            ("rec.mkv", ["-c:v", "copy", "-c:a", "pcm_s16le", "-f", "matroska"], ["opus", "mp3"], ".opus",
+             "audio/ogg; codecs=opus"),
+            ("rec.ts", ["-c", "copy", "-f", "mpegts"], ["mp4", "mp3"], ".mp3", "audio/mpeg")):
+        w = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-re", "-i", os.path.join(tdir, "video.mp4")] + args
+                             + [os.path.join(tdir, name)])
+        got, listener = [], []
+
+        def listen(stamp):
+            c = http.client.HTTPConnection("127.0.0.1", toy.port, timeout=60)
+            c.request("GET", "/yt/api/test/live/%s%s" % (stamp, ext),
+                      headers={"X-Forwarded-For": toy.ip, "Host": "192.168.1.20"})
+            r = c.getresponse()
+            got.append((r.status, r.getheader("Content-Type"), r.getheader("Content-Length")))
+            while True:
+                b = r.read1(65536)
+                if not b:
+                    break
+                got.append((b, w.poll() is not None))
+
+        def each(x):
+            if x.get("live") and not listener:
+                listener.append(threading.Thread(target=listen, args=(x["stamp"],)))
+                listener[0].start()
+
+        seen, at_ready = watch(w, {"file": name, "audio": audio}, each)
+        if listener:
+            listener[0].join(30)
+        check("%s, sound inside, being recorded: plays while it is written, its sound live" % name,
+              at_ready.get("writing") and at_ready.get("growing") and at_ready.get("live")
+              and not at_ready.get("writer_done"), {k: at_ready.get(k) for k in ("writing", "growing", "live", "writer_done")})
+        m = json.load(open(os.path.join(out, "manifest.json")))
+        a = m["audio"][0]
+        data = b"".join(g[0] for g in got[1:])
+        check("%s: the live sound is an endless %s stream (no length)" % (name, ext),
+              got and got[0][0] == 200 and got[0][1] == ctype and got[0][2] is None, got[:1])
+        check("%s: it came as it was encoded (before and after the recording ended)" % name,
+              any(not g[1] for g in got[1:]) and any(g[1] for g in got[1:]), len(got))
+        final = open(os.path.join(out, a["src"]), "rb").read()
+        # (an MP3's first frame says how long it is: filled in at the end)
+        check("%s: then the finished file is the sound, the same bytes" % name, not a.get("live") and
+              a["src"].endswith("/audio" + ext) and len(final) == len(data)
+              and final[4096 if ext == ".mp3" else 0:] == data[4096 if ext == ".mp3" else 0:], (a, len(data)))
+        check_item(toy, root, "_test", "h264", ext)
 
     # 6. a YouTube tap cancels a test; the test's status then says so
     st, j, _ = start({"file": "video.mp4", "speed": 50})

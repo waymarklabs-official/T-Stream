@@ -149,13 +149,30 @@ Add these after `?test`, joined with `&`:
 Files with the sound inside them are fine as they are: the page takes the
 sound out by itself.
 
-**A file that is still being copied or downloaded** (it changed in the last 10
-seconds) is waited for: "Waiting for video.mp4 to finish copying". Once it has
-not changed for 10 seconds, it converts and plays live like any other test
-(use `speed=` to feed it like a download). The sound needs the whole file, so
-playing can't start before the copy ends. If the sound comes from another,
-finished file (`audio=`), the picture is followed while it is still being
-written and plays at once, like YouTube.
+**A file that is still being written** (a recording, a download, a copy: it
+changed in the last 10 seconds) plays while it is written, sound and all: the
+picture converts as the file grows, and its sound is encoded as it comes and
+streamed to the toy like a radio station. It plays from the start (so at
+least 8 seconds behind what has been written) and can't skip until the file is
+complete ("No skipping while it is still being written"). The file is done once it has
+not changed for 10 seconds; from then on skipping works. The debug box says
+`audio ... (live stream)` while this is going on.
+
+This needs a file that can be read before it is complete: MKV, WebM, TS
+(`.ts`, `.m2ts`), fragmented MP4, or an MP4 with its index at the front
+(`-movflags +faststart`; a copy of one, too). An ordinary MP4 straight from a
+recorder or encoder writes its index last, so nothing can read it until it is
+complete: the page then waits ("Waiting for video.mp4 to be complete ... it is
+an MP4 with its index at the end") and plays it once it is (use `speed=` to
+feed it like a download). To record for live testing, for example:
+
+```
+ffmpeg -re -i clip.mp4 -c:v copy -c:a pcm_s16le -f matroska /srv/canvas-player/test/live.mkv
+```
+
+then open `?test=live.mkv` (in OBS: record as MKV or "Hybrid MP4"). A picture
+without any sound is also waited for (its silence needs its length), unless its
+sound comes from another, finished file (`audio=`).
 
 Only one conversion runs at a time, so a test stops a YouTube video that is
 converting (and the other way round). The test folder is made by

@@ -97,17 +97,24 @@ async function playToEnd(toy, title, label, backend) {
 
 // From the tap to the end (ended(), in the page): starts while converting,
 // every frame right, in sync, waits at the conversion edge.
-async function followPlayback(toy, label, backend, ended) {
+// live: the testing page on a recording still being written (its sound a
+// live stream; the length grows with it, so nothing to show as not converted)
+async function followPlayback(toy, label, backend, ended, live) {
   const t0 = Date.now();
   await toy.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
     { timeout: 60000, polling: 100 });
   const startMs = Date.now() - t0;
   const first = await toy.evaluate(() => {
     const p = window.TStreamApp.player, s = p.stats();
-    return { growing: p.growing, backend: s.backend, avail: p.availableEnd(), dur: p.duration };
+    return { growing: p.growing, backend: s.backend, avail: p.availableEnd(), dur: p.duration, live: s.live };
   });
-  check(label + ': playing after ' + (startMs / 1000).toFixed(1) + ' s, while still converting (' +
-    first.avail.toFixed(0) + ' of ' + first.dur.toFixed(0) + ' s ready)', first.growing && first.avail < first.dur, JSON.stringify(first));
+  if (live) {
+    check(label + ': playing after ' + (startMs / 1000).toFixed(1) + ' s, while still converting (' +
+      first.avail.toFixed(0) + ' s ready), the sound a live stream', first.growing && first.live, JSON.stringify(first));
+  } else {
+    check(label + ': playing after ' + (startMs / 1000).toFixed(1) + ' s, while still converting (' +
+      first.avail.toFixed(0) + ' of ' + first.dur.toFixed(0) + ' s ready)', first.growing && first.avail < first.dur, JSON.stringify(first));
+  }
   check(label + ': decoded with ' + backend, first.backend === backend, first.backend);
   await toy.waitForFunction(ended, null, { timeout: 120000, polling: 250 });
   const r = await toy.evaluate(() => ({ rec: window.__rec.splice(0), wrong: window.__wrong, states: window.__states.splice(0),
@@ -138,9 +145,11 @@ async function followPlayback(toy, label, backend, ended) {
     console.log('    outliers:', JSON.stringify(out.slice(0, 6)));
     console.log('    edge samples:', JSON.stringify(r.states.filter((x, i) => x.edge || (i > 0 && r.states[i - 1].edge)).slice(0, 8)));
   }
-  check(label + ': waited at the conversion edge (download slower than playback), then went on',
-    edges > 0 && r.states.some((s, i) => i > 0 && r.states[i - 1].edge && !s.edge && s.s === 'playing'), edges + ' samples');
-  check(label + ': seek bar shows the part not converted yet', r.avail.some((a) => a && parseFloat(a) < 100), r.avail.slice(0, 3).join(' '));
+  if (!live) {
+    check(label + ': waited at the conversion edge (download slower than playback), then went on',
+      edges > 0 && r.states.some((s, i) => i > 0 && r.states[i - 1].edge && !s.edge && s.s === 'playing'), edges + ' samples');
+    check(label + ': seek bar shows the part not converted yet', r.avail.some((a) => a && parseFloat(a) < 100), r.avail.slice(0, 3).join(' '));
+  }
   check(label + ': finished converting before the end', r.states.some((s) => !s.growing));
   await toy.evaluate(() => { window.__wrong = 0; });
 }
@@ -300,7 +309,7 @@ async function followPlayback(toy, label, backend, ended) {
   await toy5.goto(base + '?test=copying.mp4&speed=' + kbs);
   const waitText = await toy5.waitForFunction(() => {
     const t = document.getElementById('preptext').textContent;
-    return !document.getElementById('prep').hidden && /Waiting for copying\.mp4 to finish copying/.test(t) && t;
+    return !document.getElementById('prep').hidden && /Waiting for copying\.mp4 to be complete.*index at the end/.test(t) && t;
   }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
   check('being copied: waits for it (' + waitText + ')', !!waitText, waitText);
   await toy5.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
@@ -326,6 +335,65 @@ async function followPlayback(toy, label, backend, ended) {
   await followPlayback(toy5, 'being written', 'webcodecs',
     () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended');
   writer.kill();
+
+  // a recording: picture and sound together, written as it plays
+  const record = (name, args) => spawn('ffmpeg', ['-v', 'error', '-y', '-re', '-i', path.join(root, 'test', 'video.mp4')]
+    .concat(args, [path.join(root, 'test', name)]));
+  const ended = () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended';
+  for (const [name, args, mp3] of [['rec.mkv', ['-c:v', 'copy', '-c:a', 'pcm_s16le', '-f', 'matroska'], false],
+                                   ['rec.ts', ['-c', 'copy', '-f', 'mpegts'], true]]) {
+    const label = name + (mp3 ? ' (a toy without Opus: MP3)' : '');
+    console.log('the testing page on a recording still being written, its own sound inside: ' + label);
+    const recorder = record(name, args);
+    await new Promise((resolve) => setTimeout(resolve, 1500));
+    const page = await toyCtx.newPage();
+    page.on('pageerror', (e) => errors.push(name + ': ' + e));
+    if (mp3) {
+      await page.addInitScript(() => {
+        const can = HTMLMediaElement.prototype.canPlayType;
+        HTMLMediaElement.prototype.canPlayType = function (t) { return /opus|mp4a/.test(t) ? '' : can.call(this, t); };
+      });
+    }
+    await page.goto(base + '?test=' + name);
+    const recPrep = await page.waitForFunction((n) => {
+      const t = document.getElementById('preptext').textContent;
+      return !document.getElementById('prep').hidden && t.indexOf('Following ' + n + ' while it is written') === 0 && t;
+    }, name, { timeout: 15000 }).then((h) => h.jsonValue(), () => null);
+    check(label + ': follows it while it is written (' + recPrep + ')', !!recPrep, recPrep);
+    await page.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+      { timeout: 60000, polling: 100 });
+    const a = await page.evaluate(() => {
+      const p = window.TStreamApp.player;
+      return { src: p.audio.currentSrc, mime: p.audioInfo.mime, canSeek: p.canSeek(), t: p.currentTime };
+    });
+    check(label + ': plays before the recording is complete, its sound streamed live (' + a.mime + ')',
+      recorder.exitCode === null && /\/yt\/api\/test\/live\/[0-9a-f]{8}\.(opus|mp3)\?v=/.test(a.src) &&
+      a.mime === (mp3 ? 'audio/mpeg' : 'audio/ogg; codecs=opus'), JSON.stringify(a));
+    await page.mouse.click(500, 300); // the controls
+    await page.click('#fwd10');
+    const toastText = await page.textContent('#toast');
+    const after = await page.evaluate(() => window.TStreamApp.player.currentTime);
+    check(label + ': no skipping in a live stream (says so)', !a.canSeek && /No skipping/.test(toastText) &&
+      after - a.t < 3, toastText + ' ' + a.t + ' -> ' + after);
+    await followPlayback(page, label, 'webcodecs', ended, true);
+    const fin = await page.evaluate(() => ({ canSeek: window.TStreamApp.player.canSeek(), dur: window.TStreamApp.player.duration }));
+    check(label + ': at the end, all of it (' + fin.dur.toFixed(1) + ' s) and the finished sound can seek',
+      fin.canSeek && Math.abs(fin.dur - SECONDS) < 0.5, JSON.stringify(fin));
+    await page.evaluate(() => window.TStreamApp.player.seek(10));
+    await page.evaluate(() => window.TStreamApp.player.play());
+    await page.waitForFunction(() => {
+      const p = window.TStreamApp.player;
+      return p.state === 'playing' && p.currentTime > 11;
+    }, null, { timeout: 15000 }).catch(() => null);
+    const b = await page.evaluate(() => {
+      const p = window.TStreamApp.player;
+      return { src: p.audio.currentSrc, t: p.currentTime, state: p.state, live: p.live, wrong: window.__wrong };
+    });
+    check(label + ': then plays from 10 s with the finished file, picture right', !b.live && b.state === 'playing' &&
+      b.t > 11 && b.t < 16 && /\/media\/yt\/_test\/[0-9a-f]{8}\/audio\.(opus|mp3)\?v=/.test(b.src) && b.wrong === 0, JSON.stringify(b));
+    recorder.kill();
+    await page.close();
+  }
   await toy5.close();
 
   console.log('the toy\'s secret Funnel link');

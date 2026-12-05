@@ -104,5 +104,9 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
 - [ ] Testing page: copy a clip to `/srv/canvas-player/test/video.mp4`, open the toy page with `?test`: it
       converts and plays; first tap goes full screen; the debug box shows the source and conversion speed
 - [ ] Testing page with `yt=<a YouTube link>`: that video's title and picture; with `speed=200`: waits at the edge
-- [ ] Testing page while a clip is still being copied in: "Waiting for ... to finish copying", then it plays live
+- [ ] Testing page while an ordinary MP4 is still being copied in: "Waiting for ... to be complete ... index at
+      the end", then it plays live
+- [ ] Testing page on a recording still being written (`ffmpeg -re -i clip.mp4 -c:v copy -c:a pcm_s16le -f matroska
+      test/live.mkv`, `?test=live.mkv`): plays with its sound while it is written (debug: `audio ... (live
+      stream)`), lips in sync, ⏩ says "No skipping"; after the end, play and skipping work
 

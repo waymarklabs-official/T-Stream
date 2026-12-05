@@ -390,11 +390,14 @@
     $('poster').hidden = true;
     if (params.debug !== '0') $('debug').hidden = false;
     showPrep(0, 'Converting ' + file + '...');
-    var token = ++yt.prepToken, misses = 0;
+    var token = ++yt.prepToken, misses = 0, stamp = null;
     function alive() { return token === yt.prepToken && current === item; }
     function follow(s) {
       if (!alive()) return;
       misses = 0;
+      if (stamp === null) stamp = s.stamp;
+      // the test page open on two screens: each start replaces the other's test
+      if (s.stamp && s.stamp !== stamp) return prepFailed('Another test was started (on another screen?). Reload to start this one again.');
       item.testStatus = s;
       if (s.title && s.title !== item.title) {
         item.title = s.title;
@@ -410,7 +413,8 @@
       if (s.state === 'none') return prepFailed('Another video was started on the video box.');
       if (s.state !== 'ready') {
         var f = s.file || file, mb = s.size ? ' (' + (s.size / 1e6).toFixed(1) + ' MB so far)' : '';
-        showPrep(s.pct || 0, s.state === 'waiting' ? 'Waiting for ' + f + ' to finish copying' + mb + '...'
+        showPrep(s.pct || 0, s.state === 'waiting' ? 'Waiting for ' + f + ' to be complete' + mb +
+            (s.wait ? ': ' + s.wait : '') + '...'
           : s.writing ? 'Following ' + f + ' while it is written' + mb + '...'
           : (s.state === 'downloading' ? 'Feeding ' : 'Converting ') + f + '...');
       } else if (!player) {
@@ -442,12 +446,18 @@
     var conv = t.converted || 0, took = Math.max(0.1, t.elapsed || 0);
     out.push('convert  ' + (t.finished ? 'finished' : t.state) + '   ' + (t.segments || 0) + ' segments, ' +
       conv.toFixed(1) + ' of ' + (t.duration || 0).toFixed(1) + ' s in ' + took.toFixed(1) + ' s (' +
-      (conv / took).toFixed(2) + 'x realtime)');
+      (conv / took).toFixed(2) + 'x realtime' + (t.writing ? ', as fast as it is written' : '') + ')');
     out.push('         playable after ' + (t.readyAfter == null ? '-' : t.readyAfter.toFixed(1) + ' s') +
       '   picture fed ' + (t.speed ? 'at ' + t.speed + ' KB/s' : t.writing ? 'as it is written' : 'all at once'));
     var mb = ((t.size || 0) / 1e6).toFixed(1) + ' MB so far';
-    if (t.state === 'waiting') out.push('waiting  ' + t.file + ' is still being written (' + mb + '): converts live once complete');
-    if (t.writing) out.push('writing  ' + mb + '; plays while it is written (sound from ' + t.sound + ')');
+    if (t.state === 'waiting') {
+      out.push('waiting  ' + t.file + ' is still being written (' + mb + ') and can only play once it is complete:');
+      out.push('         ' + (t.wait || '?'));
+    }
+    if (t.writing) {
+      out.push('writing  ' + mb + '; plays while it is written, sound ' +
+        (t.sound ? 'from ' + t.sound : t.live ? 'its own, streamed live (no skipping until it is complete)' : 'its own'));
+    }
     return out;
   }
 
@@ -708,7 +718,7 @@
     var lines = !s ? [] : [
       'backend  ' + s.backend + '  (' + s.detail + ')',
       'codec    ' + s.codec,
-      'audio    ' + s.audio,
+      'audio    ' + s.audio + (s.live ? '  (live stream)' : ''),
       'state    ' + s.state + '   clock ' + s.clock.toFixed(3) + '   audio ' + s.audioTime.toFixed(3),
       'drift    ' + s.driftMs.toFixed(0) + ' ms   behind ' + s.behindMs.toFixed(0) + ' ms   draw late ' +
         s.lastLateMs.toFixed(0) + ' ms (max ' + s.maxLateMs.toFixed(0) + ')',
@@ -723,7 +733,8 @@
     if (s && s.lastError) lines.push('error    ' + s.lastError);
     if (s && s.growing) {
       lines.push('growing  ' + s.availableEnd.toFixed(1) + ' s playable' +
-        (player && player.edgeWait ? ', waiting at the edge for more' : ''));
+        (player && player.edgeWait ? ', waiting at the edge until ' + player.edgeNeed() + ' s ahead are ready' : '') +
+        (player && player.edgeWaits ? '   (waited ' + player.edgeWaits + 'x)' : ''));
     }
     if (current && current.testStatus) lines = lines.concat(testLines(current.testStatus));
     $('debugtext').textContent = lines.join('\n');
@@ -735,10 +746,15 @@
     else player.play();
   }
 
+  function seekTo(t) {
+    if (!player.canSeek()) return toast('No skipping while it is still being written');
+    player.seek(t);
+  }
+
   function seekBy(dt) {
     if (!player) return;
     var d = player.duration || 0;
-    player.seek(Math.max(0, Math.min(d, player.currentTime + dt)));
+    seekTo(Math.max(0, Math.min(d, player.currentTime + dt)));
     showControls();
   }
 
@@ -782,7 +798,7 @@
   function endDrag() {
     if (!dragging) return;
     dragging = false;
-    if (player && Math.abs(+scrub.value - player.currentTime) > 0.3) player.seek(+scrub.value);
+    if (player && Math.abs(+scrub.value - player.currentTime) > 0.3) seekTo(+scrub.value);
     showControls();
   }
   ['change', 'pointerup', 'pointercancel', 'touchend', 'touchcancel', 'blur'].forEach(function (t) {

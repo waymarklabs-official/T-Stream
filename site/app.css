@@ -460,6 +460,9 @@ input[type=range]::-webkit-slider-thumb {
 
 .errorcard .big { font-size: 22px; font-weight: 800; }
 .errorcard .detail { font-size: 13px; color: var(--muted); word-break: break-word; }
+/* the testing page: the videos in the test folder, to tap one */
+.errorfiles { max-height: 40vh; overflow-y: auto; margin: 0 0 12px; }
+.errorfiles .btn { display: block; width: 100%; margin: 6px 0; font-size: 15px; word-break: break-all; }
 
 .face {
   position: relative;

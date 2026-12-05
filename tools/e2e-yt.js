@@ -266,14 +266,17 @@ async function followPlayback(toy, label, backend, ended, live) {
   console.log('the testing page (?test): ROOT/test/video.mp4 (H.264, AAC) fed like a slow download');
   const size = fs.statSync(path.join(root, 'test', 'video.mp4')).size;
   const kbs = Math.max(1, Math.floor(size / 1024 / SECONDS * 0.7)); // slower than it plays: waits at the edge
+  // no file named: the one written last (but not in the last few seconds: still being written)
+  const ago = Date.now() / 1000 - 30;
+  fs.utimesSync(path.join(root, 'test', 'video.mp4'), ago, ago);
   const toy5 = await toyCtx.newPage();
   toy5.on('pageerror', (e) => errors.push('toy5: ' + e));
   await toy5.goto(base + '?test&title=Test%20clip&thumb=cover.png&speed=' + kbs);
   const prepText = await toy5.waitForFunction(() => {
-    const p = document.getElementById('prep');
-    return !p.hidden && document.getElementById('preptext').textContent;
+    const p = document.getElementById('prep'), t = document.getElementById('preptext').textContent;
+    return !p.hidden && /video\.mp4/.test(t) && t;
   }, null, { timeout: 10000 }).then((h) => h.jsonValue(), () => null);
-  check('test page: starts converting by itself (' + prepText + ')', /video\.mp4/.test(prepText || ''), prepText);
+  check('test page: starts converting the newest video by itself (' + prepText + ')', !!prepText, prepText);
   check('test page: the title given', (await toy5.textContent('#title')) === 'Test clip');
   const poster = await toy5.waitForFunction(() => {
     const i = document.getElementById('poster');
@@ -335,6 +338,34 @@ async function followPlayback(toy, label, backend, ended, live) {
   await followPlayback(toy5, 'being written', 'webcodecs',
     () => window.TStreamApp.player && window.TStreamApp.player.state === 'ended');
   writer.kill();
+
+  console.log('the testing page on a file that is not there; then reloaded again and again');
+  const ctx6 = await browser.newContext({ viewport: { width: 1024, height: 600 }, hasTouch: true });
+  const toy6 = await ctx6.newPage();
+  toy6.on('pageerror', (e) => errors.push('toy6: ' + e));
+  await toy6.goto(base + '?test=nothing.mkv');
+  await toy6.waitForSelector('#errorfiles:not([hidden])');
+  const listed = await toy6.$$eval('#errorfiles button', (bs) => bs.map((b) => b.textContent));
+  check('a name not there: the videos there to tap (' + listed.join(', ') + ')',
+    listed.indexOf('video.mp4') >= 0 && listed.indexOf('nothing.mkv') < 0, listed.join(', '));
+  await toy6.tap('#errorfiles button:text-is("video.mp4")'); // one tap (the controls are hidden)
+  await toy6.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 60000, polling: 100 });
+  check('one tap on it plays it', /[?&]test=video\.mp4/.test(await toy6.evaluate(() => location.search)));
+  let posts = 0;
+  toy6.on('request', (r) => { if (r.method() === 'POST') posts++; });
+  for (let i = 0; i < 2; i++) await toy6.goto(base + '?test=video.mp4');
+  posts = 0;
+  await toy6.goto(base + '?test=video.mp4');
+  await toy6.waitForTimeout(1500);
+  const guard = await toy6.evaluate(() => document.getElementById('prep').hidden ? '' : document.getElementById('preptext').textContent);
+  check('loaded again and again: no new test until a tap (' + guard + ')', /loaded \d+ times.*Tap to start/.test(guard) &&
+    posts === 0, posts + ' ' + guard);
+  await toy6.tap('#player');
+  await toy6.waitForFunction(() => window.TStreamApp.player && window.TStreamApp.player.state === 'playing', null,
+    { timeout: 60000, polling: 100 });
+  check('the tap starts it', true);
+  await ctx6.close();
 
   // a recording: picture and sound together, written as it plays
   const record = (name, args) => spawn('ffmpeg', ['-v', 'error', '-y', '-re', '-i', path.join(root, 'test', 'video.mp4')]

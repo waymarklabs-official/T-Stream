@@ -58,6 +58,8 @@ AUDIO = {  # what the toy can play -> how YouTube's sound is kept (no re-encodin
 AUDIO_NAMES = ("opus", "mp4", "mp3")
 TEST_NAME = re.compile(r"^[^/\\\x00-\x1f.][^/\\\x00-\x1f]{0,200}$")  # a file right in ROOT/test/
 IMAGE_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".ts", ".m2ts", ".mts", ".avi", ".flv", ".mpg", ".mpeg",
+              ".3gp", ".ogv", ".wmv")  # the testing page's choice when no file is named
 WRITING_SECONDS = float(os.environ.get("TSTREAM_TEST_SETTLE") or 10)  # a test file changed this recently is still being written
 
 
@@ -409,7 +411,7 @@ class YouTube:
         if kind not in KINDS:
             raise self.Http(400, "bad kind")
         audio_ok = [a for a in (audio_ok or []) if a in AUDIO_NAMES] or ["mp3"]
-        path = self._test_file(name or "video.mp4")
+        path = self._test_file(name) if name else self._newest_test_file(sound)
         sound_path = self._test_file(sound) if sound else None
         if thumb_file:
             if os.path.splitext(thumb_file)[1].lower() not in IMAGE_EXTS:
@@ -447,12 +449,45 @@ class YouTube:
         path = os.path.join(self.test_dir, name)
         if os.path.isfile(path):
             return path
+        there = self._test_listing()
+        raise self.Http(404, "There is no %s in %s on the Pi. %s" % (
+            name, self.test_dir, "It has: %s." % ", ".join(sorted(there)[:30]) if there else "It is empty."),
+                        files=self._test_videos())
+
+    def _test_listing(self):
         try:
-            there = sorted(n for n in os.listdir(self.test_dir) if not n.startswith("."))
+            return [n for n in os.listdir(self.test_dir) if not n.startswith(".")]
         except OSError:
             raise self.Http(404, "%s doesn't exist on the Pi yet (tstream update makes it)." % self.test_dir)
-        raise self.Http(404, "There is no %s in %s on the Pi. %s" % (
-            name, self.test_dir, "It has: %s." % ", ".join(there[:30]) if there else "It is empty."))
+
+    def _test_videos(self):
+        """The videos in the test folder, the last one written first."""
+        out = []
+        for n in self._test_listing():
+            p = os.path.join(self.test_dir, n)
+            if os.path.splitext(n)[1].lower() in VIDEO_EXTS and TEST_NAME.match(n) and os.path.isfile(p):
+                try:
+                    out.append((os.stat(p).st_mtime, n))
+                except OSError:
+                    pass
+        return [n for _, n in sorted(out, reverse=True)]
+
+    def _newest_test_file(self, sound):
+        """?test without a name: the video copied or recorded last (one that
+        can't be read yet counts: it may be still arriving; sound alone,
+        like a .webm of music, doesn't)."""
+        for n in [n for n in self._test_videos() if n != sound][:10]:
+            path = os.path.join(self.test_dir, n)
+            try:
+                if not video_stream(self.app.prep.probe(path)):
+                    continue
+            except RuntimeError:
+                pass
+            return path
+        there = self._test_listing()
+        raise self.Http(404, "There is no video in %s on the Pi yet. %s" % (
+            self.test_dir, "It has: %s." % ", ".join(sorted(there)[:30]) if there else "It is empty."),
+                        files=self._test_videos())
 
     def oembed(self, vid):
         """A YouTube video's title and channel, quickly (no yt-dlp)."""

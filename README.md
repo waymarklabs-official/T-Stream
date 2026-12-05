@@ -182,7 +182,9 @@ says `audio ... (live stream)` while this is going on, and shows:
   behind the recording the toy is; `converting at ...x`: below 1 the Pi
   can't keep up (it says TOO SLOW): record smaller or at a lower frame rate
 - `level`: how loud the recording's sound is (SILENT: there is no sound in
-  the recording itself, so none on the toy either)
+  the recording itself, so none on the toy either; `no sound track` or
+  `... s of silence put in`: the recording has none there, and the Pi plays
+  silence instead)
 - `sound`: what the toy's audio player is doing (playing or paused,
   volume, MUTED, an ERROR, how far it has loaded)
 
@@ -198,9 +200,11 @@ feed it like a download). To record for live testing, for example:
 ffmpeg -re -i clip.mp4 -c:v copy -c:a pcm_s16le -f matroska /srv/canvas-player/test/live.mkv
 ```
 
-then open `?test` (in OBS: record as MKV or "Hybrid MP4"). A picture
-without any sound is also waited for (its silence needs its length), unless its
-sound comes from another, finished file (`audio=`).
+then open `?test` (in OBS: record as MKV or "Hybrid MP4"). A recording without
+sound (no sound track, an empty one, or sound that stops) plays too: the Pi
+puts in silence where there is none, as the toy needs a sound to keep time by.
+The debug box then says `no sound track` or `... s of silence put in`, and
+measures how far behind it is from the converted picture instead.
 
 Only one conversion runs at a time, so a test (also one the Pi starts because
 a video arrived in the folder) stops a YouTube video that is

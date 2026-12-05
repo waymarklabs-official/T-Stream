@@ -115,6 +115,8 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
       (note the number, and the `converting at ...x` and `level` lines), sound audible. Start a second
       recording: the toy moves on to it and the first file is gone from `test/`
 - [ ] Reload the toy page during a recording: it doesn't start over, and plays near the end of the recording
+- [ ] A recording without sound (no microphone or sound source): it still plays live on the toy (no
+      "Couldn't play this one"), debug `level` says `no sound track` or `... s of silence put in`
 - [ ] No sound on the toy? Send a photo of the debug box: the `level` line (is the recording silent?) and the
       `sound` line (paused, volume, MUTED, ERROR, clock steps)
 

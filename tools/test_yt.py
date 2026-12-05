@@ -20,6 +20,7 @@ import json
 import os
 import shutil
 import socket
+import struct
 import subprocess
 import sys
 import tempfile
@@ -574,14 +575,16 @@ def test_page(toy, root):
           and seen[-1].get("finished"), {k: at_ready.get(k) for k in ("growing", "writer_done", "state")})
     check_item(toy, root, "_test", "h264", ".m4a")
 
-    # no sound at all: the same (silence as long as all of it)
-    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live2.mp4"), 4)
+    # no sound track at all: plays while it is written, silence as its sound (kept up with the picture)
+    w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live2.mp4"), 10)
     seen, at_ready = watch(w, {"file": "live2.mp4", "kind": "mpeg1", "audio": ["mp3"]})
     m = json.load(open(os.path.join(out, "manifest.json")))
     a = os.path.join(out, m["audio"][0]["src"])
-    check("a picture alone still being written: waited for, then all of it with silence as long",
-          at_ready.get("writer_done") and seen[-1].get("finished") and m["tracks"][0]["frames"] == SECONDS * 30
-          and abs(prep.media_duration(a) - SECONDS) < 0.2, (at_ready.get("writer_done"), m["tracks"][0]["frames"]))
+    check("a picture alone still being written: plays while it is written, silence as its sound",
+          at_ready.get("writing") and at_ready.get("live") and at_ready.get("nosound")
+          and not at_ready.get("writer_done") and seen[-1].get("finished") and m["tracks"][0]["frames"] == SECONDS * 30
+          and a.endswith(".mp3") and abs(prep.media_duration(a) - SECONDS) < 0.2 and not check_prep.beep_onsets(a),
+          ({k: at_ready.get(k) for k in ("writing", "live", "nosound", "writer_done")}, m["tracks"][0]["frames"], a))
 
     # sound from a finished file: the picture is followed as it is written
     w = slow_copy(os.path.join(root, "fake-media", "video.mp4"), os.path.join(tdir, "live.mp4"), 8)
@@ -657,6 +660,39 @@ def test_page(toy, root):
               any((x.get("recorded") or 0) > 10 and not x["writer_done"] for x in seen)
               and any((x.get("level") or {}).get("max", -99) > -20 for x in seen),
               [(x.get("recorded"), x.get("level")) for x in seen[::15]])
+
+    # a recording whose sound track has nothing in it, or whose sound stops: silence where it has none,
+    # kept up with the picture (the sound is the toy's clock: without it the toy waited, then gave up),
+    # in Opus at a steady bitrate (silence at Opus's usual variable bitrate is too little for the toy to start)
+    empty = os.path.join(root, "empty.wav")
+    with open(empty, "wb") as f:
+        f.write(b"RIFF" + struct.pack("<I", 36) + b"WAVEfmt " + struct.pack("<IHHIIHH", 16, 1, 2, 48000, 192000, 4, 16)
+                + b"data" + struct.pack("<I", 0))
+    # (the picture with a keyframe every 0.5 s: without sound the MKV is written a keyframe at a time,
+    # and here a file not written for 2 s is complete)
+    vcodec = ["-c:v", "libx264", "-preset", "ultrafast", "-g", "15", "-pix_fmt", "yuv420p"]
+    for name, args, what in (
+            ("empty.mkv", ["-i", empty, "-map", "0:v", "-map", "1:a", "-c:a", "copy"], "nothing in its sound track"),
+            ("stops.mkv", ["-af", "atrim=0:8", "-c:a", "pcm_s16le"], "its sound stopping at 8 s")):
+        w = subprocess.Popen(["ffmpeg", "-v", "error", "-y", "-re", "-i", os.path.join(tdir, "video.mp4")] + args
+                             + vcodec + ["-max_interleave_delta", "200000", "-f", "matroska", os.path.join(tdir, name)])
+        seen, at_ready = watch(w, {"file": name, "audio": ["opus", "mp3"]})
+        m = json.load(open(os.path.join(out, "manifest.json")))
+        a = os.path.join(out, m["audio"][0]["src"])
+        length = prep.media_duration(a)
+        rate = os.path.getsize(a) / max(1, length)
+        filled = seen[-1].get("filled") or 0
+        onsets = check_prep.beep_onsets(a)
+        beeps_ok = (not onsets if name == "empty.mkv" else
+                    7 <= len(onsets) <= 8 and max(abs(x - round(x)) for x in onsets) < 0.03)
+        check("a recording with %s: plays while it is written, silence where it has none (%.0f s of it), "
+              "as long as the picture, %s" % (what, filled, "no beeps" if name == "empty.mkv" else "its beeps in step"),
+              at_ready.get("writing") and at_ready.get("live") and not at_ready.get("nosound")
+              and not at_ready.get("writer_done") and any(x.get("quiet") for x in seen) and seen[-1].get("finished")
+              and m["tracks"][0]["frames"] == SECONDS * 30 and a.endswith(".opus") and abs(length - SECONDS) < 0.2
+              and SECONDS - (0 if name == "empty.mkv" else 8) - 2 < filled < SECONDS + 1 and beeps_ok,
+              ({k: at_ready.get(k) for k in ("writing", "live", "writer_done")}, filled, length, onsets[:10]))
+        check("%s: its live sound at a steady bitrate, silence too (%.0f bytes/s)" % (name, rate), rate > 6000, rate)
 
     # the same test asked for again (a reload, a second screen) joins it; restart=1 starts over
     _, j1, _ = start({"file": "video.mp4"})

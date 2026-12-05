@@ -491,10 +491,13 @@ async function followPlayback(toy, label, backend, ended, live, from) {
   const lag = await toy7.evaluate(() => fetch('yt/api/test').then((r) => r.json()).then((j) => ({
     auto: j.auto, file: j.file, recorded: j.recorded, t: window.TStreamApp.player.currentTime,
     dbg: document.getElementById('debugtext').textContent })));
-  check('... started by the Pi as the file arrived; ' + (lag.recorded - lag.t).toFixed(1) + ' s behind the recording',
-    lag.auto && lag.file === 'cam1.mkv' && lag.recorded - lag.t < 8 && /s behind the recording/.test(lag.dbg) &&
-    /started by the Pi/.test(lag.dbg) && /level {4}its sound: max/.test(lag.dbg) && /clock steps/.test(lag.dbg),
-    JSON.stringify(lag));
+  // (the waiting page asks every 2 s, the Pi's watcher once it can read the file: either may start it first;
+  // tools/test_yt.py checks the watcher alone)
+  check('... started as the file arrived (by ' + (lag.auto ? 'the Pi' : 'the waiting page, just before the Pi') +
+    '); ' + (lag.recorded - lag.t).toFixed(1) + ' s behind the recording',
+    lag.file === 'cam1.mkv' && lag.recorded - lag.t < 8 && /s behind the recording/.test(lag.dbg) &&
+    (!lag.auto || /started by the Pi/.test(lag.dbg)) && /level {4}its sound: max/.test(lag.dbg) &&
+    /clock steps/.test(lag.dbg), JSON.stringify(lag));
   const cam2 = recordTo('cam2.mkv');
   const switched = await toy7.waitForFunction(() => {
     const p = window.TStreamApp.player;
@@ -511,6 +514,33 @@ async function followPlayback(toy, label, backend, ended, live, from) {
   await followPlayback(toy7, 'watched folder, cam2.mkv', 'webcodecs', ended, true, from2 + 1);
   cam1.kill();
   cam2.kill();
+
+  // (the toy waited 20 s for sound that never came, then said it couldn't play it)
+  console.log('a recording whose sound track has nothing in it: plays live, silence as its sound');
+  const wav = Buffer.alloc(44); // a WAV of no length: a sound track with nothing in it
+  wav.write('RIFF', 0); wav.writeUInt32LE(36, 4); wav.write('WAVEfmt ', 8); wav.writeUInt32LE(16, 16);
+  wav.writeUInt16LE(1, 20); wav.writeUInt16LE(2, 22); wav.writeUInt32LE(48000, 24); wav.writeUInt32LE(192000, 28);
+  wav.writeUInt16LE(4, 32); wav.writeUInt16LE(16, 34); wav.write('data', 36); wav.writeUInt32LE(0, 40);
+  fs.writeFileSync(path.join(root, 'empty.wav'), wav);
+  const cam3 = spawn('ffmpeg', ['-v', 'error', '-y', '-re', '-i', path.join(root, 'rec-src.mp4'), '-i',
+    path.join(root, 'empty.wav'), '-map', '0:v', '-map', '1:a', '-c', 'copy', '-max_interleave_delta', '200000',
+    '-f', 'matroska', path.join(tdir, 'cam3.mkv')]);
+  const on3 = await toy7.waitForFunction(() => {
+    const p = window.TStreamApp.player;
+    return p && p.state === 'playing' && /source {3}cam3\.mkv/.test(document.getElementById('debugtext').textContent);
+  }, null, { timeout: 40000, polling: 100 }).then(() => true, () => false);
+  const from3 = await toy7.evaluate(() => {
+    window.__rec = [];
+    window.__wrong = 0;
+    return window.TStreamApp.player.currentTime;
+  });
+  await toy7.waitForFunction(() => window.TStreamApp.player.currentTime > 10, null, { timeout: 30000 }).catch(() => null);
+  const dbg3 = await toy7.textContent('#debugtext');
+  check('... it plays on the toy, the Pi putting in silence where it has none',
+    on3 && /s of silence put in where its sound track had no sound/.test(dbg3) && /SILENT/.test(dbg3) &&
+    /behind the converted picture/.test(dbg3) && !(await toy7.isVisible('#errorcard')), dbg3);
+  await followPlayback(toy7, 'empty sound track, cam3.mkv', 'webcodecs', ended, true, from3 + 1);
+  cam3.kill();
   setWatch(false);
   await toy7.close();
   await toy5.close();

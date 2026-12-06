@@ -344,10 +344,14 @@
    * plays that stream (?cut=...), whose time 0 is that place (audioBase).
    * load(url, Infinity) starts LIVE_MARGIN seconds before the end of what
    * is converted, and a player that has fallen far behind the recording
-   * (it waited for the conversion) skips forward again.
+   * (it waited for the conversion) skips forward again. A stream that
+   * stops coming while the recording goes on (it ended or broke off early,
+   * or sent nothing for LIVE_STALL_MS) is started again from where the
+   * sound got to (see _liveWatch).
    */
   var LIVE_MARGIN = 3;  // seconds behind the converted end that a live recording plays at
   var LIVE_SLACK = 6;   // ... and how much further behind it may fall before skipping forward
+  var LIVE_STALL_MS = 3000; // a live sound standing still this long with the picture there: a new stream
 
   function CanvasPlayer(opts) {
     var cfg = opts.config || {};
@@ -371,6 +375,12 @@
     this.finalAudio = null;   // ...and the finished sound file, once there is one
     this.audioBase = 0;       // the video time where the live stream being played starts
     this.followLive = false;  // keeping up with a live recording (not skipped back by hand)
+    this.liveBroken = null;   // {why, resume}: its stream stopped coming early (see _liveWatch)
+    this.liveSeenT = NaN;     // ... where the live sound was, and since when (a stall)
+    this.liveSeenAt = 0;
+    this.liveTries = 0;       // new streams started without the sound getting further
+    this.liveTryAt = -1e9;    // ... the last one: when, and where
+    this.liveTryT = 0;
     this.lastTChange = 0;
     this.lastPoll = 0;
     this.minTs = 0;
@@ -391,7 +401,7 @@
     this.progressUs = 0;
     this.st = { drawn: 0, dropped: 0, preroll: 0, resyncs: 0, autoResyncs: 0, errors: 0, stalls: 0, maxLateMs: 0,
                 fps: 0, fpsCount: 0, fpsStart: nowMs(), lastError: '', switchedFrom: '', clockStepMs: 0,
-                liveSkips: 0 };
+                liveSkips: 0, liveRestarts: 0, liveWhy: '' };
     this._listeners = [];
     this._tick = this._tick.bind(this);
     this.rafId = raf(this._tick);
@@ -585,11 +595,22 @@
     });
     this._on(a, 'waiting', function () { if (!self.seeking && !a.paused) self._setState('buffering'); });
     this._on(a, 'ended', function () {
+      if (self.live && !self.seeking && self._liveGoesOn()) { // (the recording goes on: cut off on the way)
+        self.liveBroken = { why: 'its stream ended early', resume: true };
+        self._setState('buffering');
+        return;
+      }
       self._setState('ended');
       if (self.opts.onEnded) self.opts.onEnded();
     });
     this._on(a, 'error', function () {
       var e = a.error;
+      if (self.live && self._cancelWait) return; // (a seek waiting for this stream reports it)
+      if (self.live && self._liveGoesOn()) {
+        self.liveBroken = { why: 'its stream broke off (error ' + (e && e.code) + ')',
+                            resume: !a.paused || self.state === 'playing' || self.state === 'buffering' };
+        return;
+      }
       self._fail(new Error('Audio failed to load (code ' + (e && e.code) + ')'));
     });
     a.preload = 'auto';
@@ -610,6 +631,48 @@
     t = Math.max(0, Math.min(t, this.availableEnd() - 1));
     if (t < 0.5) return Promise.resolve(null);
     return getJSON(this.base + this.audioInfo.src + '?at=' + t.toFixed(3) + '&t=' + Date.now());
+  };
+
+  // Is there more of a live recording than the sound has got to (so a
+  // stream that ends now was cut off on the way)?
+  P._liveGoesOn = function () {
+    return this.growing || this.audio.currentTime + this.audioBase < this.availableEnd() - 1;
+  };
+
+  // The live sound stopped coming while the recording goes on: its stream
+  // ended or broke off early (the toy's connection, something on the way
+  // to it: liveBroken), or the sound has stood still for LIVE_STALL_MS
+  // while it plays and the picture is there. A new stream from where the
+  // sound got to (the finished file once there is one), tried less often
+  // while that gets it no further.
+  P._liveWatch = function () {
+    var a = this.audio, n = nowMs(), t = a.currentTime + this.audioBase;
+    var playing = !a.paused && !this.seeking && !this.edgeWait;
+    if (!playing || t !== this.liveSeenT) {
+      this.liveSeenT = t;
+      this.liveSeenAt = n;
+    }
+    var b = this.liveBroken;
+    if (!b && playing && n - this.liveSeenAt > LIVE_STALL_MS && this.availableEnd() - t > 1 &&
+        !(global.document && document.hidden)) {
+      b = { why: 'no sound came for ' + LIVE_STALL_MS / 1000 + ' s', resume: true };
+    }
+    if (!b || this.seeking) return;
+    if (!this._liveGoesOn() || !this.growing && this.liveTries >= 3) { // the end after all
+      this.liveBroken = null;
+      this._setState('ended');
+      if (this.opts.onEnded) this.opts.onEnded();
+      return;
+    }
+    if (t > this.liveTryT + 2) this.liveTries = 0; // it played on since the last one
+    if (n - this.liveTryAt < Math.min(10000, 2000 * this.liveTries)) return;
+    this.liveBroken = null;
+    this.liveTries++;
+    this.liveTryAt = this.liveSeenAt = n;
+    this.liveTryT = t;
+    this.st.liveRestarts++;
+    this.st.liveWhy = b.why;
+    (this.finalAudio ? this._leaveLive(t, b.resume) : this._liveSeek(t, b.resume, true)).catch(noop);
   };
 
   // Where a page opened while a recording is still being written starts:
@@ -1084,6 +1147,7 @@
       this._poll();
       this._edge(c);
     }
+    if (this.live) this._liveWatch();
 
     var n = nowMs();
     if (n - this.st.fpsStart >= 1000) {
@@ -1119,6 +1183,10 @@
 
   P.pause = function () {
     this._resumeAfterSeek = false;
+    if (this.liveBroken) { // (a new live stream comes, paused)
+      this.liveBroken.resume = false;
+      this._setState('paused');
+    }
     if (this.edgeWait) {
       this.edgeWait = false;
       this._setState('paused');
@@ -1138,8 +1206,9 @@
   };
 
   // A live sound can't move: a seek plays a new stream of it from the place
-  // just before t (see _livePlace), and the picture goes there.
-  P._liveSeek = function (t, resume) {
+  // just before t (see _livePlace), and the picture goes there. again: a
+  // stream that stopped coming (_liveWatch), which tries again if this fails.
+  P._liveSeek = function (t, resume, again) {
     var self = this, a = this.audio, token = ++this.seekToken;
     this.edgeWait = false;
     this._resumeAfterSeek = resume; // play/pause meanwhile change it
@@ -1157,6 +1226,11 @@
     }).catch(function (err) {
       if (token !== self.seekToken || self.destroyed) return;
       self.seeking = false;
+      if (again && self.live && !/HTTP 404/.test(err && err.message)) { // (404: this test was started again)
+        self.liveBroken = { why: 'a new stream failed (' + (err && err.message) + ')', resume: resume };
+        self._setState('buffering');
+        return;
+      }
       self._fail(err);
       throw err;
     });
@@ -1213,6 +1287,8 @@
       clockStepMs: this.st.clockStepMs,
       followLive: this.followLive,
       liveSkips: this.st.liveSkips,
+      liveRestarts: this.st.liveRestarts,
+      liveWhy: this.st.liveWhy,
       driftMs: this.lastDrawnTs >= 0 ? (c - this.lastDrawnTs) / 1000 : 0,
       behindMs: this.lastDrawnEnd >= 0 ? Math.max(0, (c - this.lastDrawnEnd) / 1000) : 0,
       lastLateMs: this.lastLateMs || 0,

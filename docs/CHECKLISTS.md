@@ -119,6 +119,10 @@ On your phone, on the same Wi-Fi as the Pi (then once more with only Tailscale o
       "Couldn't play this one"), debug `level` says `no sound track` or `... s of silence put in`
 - [ ] `?test` open on the toy and on a phone at once, then a recording arrives: it converts once (the debug
       box's `convert` line keeps counting up, not back to 0 segments) and both play it
+- [ ] A recording of a minute or more, played on the toy through its secret link: it plays on past the first
+      few seconds to the end. Debug `restart` (if there) says how often the sound was asked for again and
+      why; `streams` says what the Pi sent. If it still stops: a photo of the debug box while it is stopped
+      (the `sound` line's `loaded to`, `restart`, `streams`, `live`)
 - [ ] No sound on the toy? Send a photo of the debug box: the `level` line (is the recording silent?) and the
       `sound` line (paused, volume, MUTED, ERROR, clock steps)
 

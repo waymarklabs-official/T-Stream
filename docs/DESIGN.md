@@ -321,7 +321,26 @@ the secret `/k/<key>/` path. `POST play` needs the `X-TStream` header.
   under 2 s. At the conversion edge a live player waits for 3 s, never
   more (each second waited would stay as delay behind the recording), and
   one that is more than 9 s behind the converted end while following it
-  (not after a skip back) skips forward to 3 s behind it. A file still
+  (not after a skip back) skips forward to 3 s behind it. A live sound that
+  stops coming while the recording goes on (`_liveWatch`): its stream ends
+  early (`ended` with more picture after it, or the manifest still
+  growing), breaks off (`error`), or stands still for 3 s
+  (`LIVE_STALL_MS`) while it plays with the picture there. The player then
+  asks for a new stream from where the sound got to (`_liveSeek`; the
+  finished file with `_leaveLive` once there is one), at most every
+  2 s × the tries that got the sound no further (up to 10 s), never giving
+  up while the recording goes on (a test started again ends it: the
+  manifest's `v` changes, or `?at=` is a 404). On the toy, the sound played
+  what was there when it asked (about 5 s) and then nothing more came;
+  `TSTREAM_TEST_LIVE_FAULT` (a file with `end=<s>` or `stall=<s>` in it,
+  read as each stream goes) makes the Pi end, or stop sending for 8 s,
+  every live stream that many seconds after it starts, for the tests. The
+  Pi counts the streams it sends (`TestBuild._counted`): status `streams`
+  = {`open`: [{`from`, `seconds`, `kb`}], `started`, `last`: {..., `how`
+  it ended: all of the sound sent, the player (or something on the way)
+  closed it, another test replaced this one}}, and logs a line as each
+  ends; the debug box shows them with the player's `liveRestarts` and why.
+  A file still
   being written is cut into 2 s segments (`LIVE_SEGMENT_SECONDS`), playable
   after 4 s. `GET /yt/api/test` adds `recorded` (seconds of sound encoded:
   how far the recording has got) and `level` (`volumedetect` on the last
@@ -423,7 +442,8 @@ tools/test_yt.py        # YouTube tab API with a fake YouTube (slow downloads, f
                         # 2 s segments, recorded/level; no name: the newest video; a missing one
                         # lists the videos; the same test again joins it, restart starts over;
                         # two screens with different sounds share it (MP3), join-only is a 409 when
-                        # it can't play; an empty file is waited for, not an error;
+                        # it can't play; an empty file is waited for, not an error; the live
+                        # streams sent are counted (status "streams");
                         # the watcher: only the newest video stays, a recording arriving starts at
                         # once and the page joins it, a sound arriving changes nothing
 tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while converting, waits at the edge,
@@ -436,7 +456,9 @@ tools/e2e-add.sh --yt   # the toy's YouTube tab through Caddy: plays while conve
                         # finished sound; a missing file's list (one tap plays one), a page loaded
                         # again and again waits for a tap; the watched folder: plain ?test waits, a
                         # recording plays by itself a few seconds behind, the next replaces it; two
-                        # screens (one without Opus) on ?test: one conversion, both play it
+                        # screens (one without Opus) on ?test: one conversion, both play it; its
+                        # live sound stream ending early, then stalling: a new one each time, every
+                        # frame and sync checked to the end
 tools/test_hotspot.sh   # hotspot scripts against a fake NetworkManager
 ```
 

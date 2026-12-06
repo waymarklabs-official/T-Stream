@@ -177,9 +177,12 @@ encoded as it comes and streamed to the toy like a radio station. The toy plays
 about 5 seconds behind the recording: a page opened (or reloaded) once the
 recording has been going a while starts near where it has got to, not at its
 start, and if the toy falls further behind (the Pi converting too slowly for a
-while) it skips forward to catch up. Skipping (−10 s, the bar) works while it
-records. The file is done once it has not changed for 10 seconds. The debug box
-says `audio ... (live stream)` while this is going on, and shows:
+while) it skips forward to catch up. If the sound stops coming to the toy
+while the recording goes on (its stream cut off or held up on the way), the toy
+asks for it again from where it got to, after 3 seconds at most. Skipping
+(−10 s, the bar) works while it records. The file is done once it has not
+changed for 10 seconds. The debug box says `audio ... (live stream)` while this
+is going on, and shows:
 
 - `live`: how much has been recorded, converted and played, and how far
   behind the recording the toy is; `converting at ...x`: below 1 the Pi
@@ -190,6 +193,13 @@ says `audio ... (live stream)` while this is going on, and shows:
   silence instead)
 - `sound`: what the toy's audio player is doing (playing or paused,
   volume, MUTED, an ERROR, how far it has loaded)
+- `restart`: how often the toy asked for the sound again, and why (its
+  stream ended early, broke off, or nothing came for 3 s)
+- `streams`: the sound the Pi has sent (to every screen): how many streams,
+  how much each one sending now has sent, and how the last one ended. A
+  stream still sending while the toy's sound stands still (`loaded to` in
+  `sound` doesn't grow) is held up somewhere between the Pi and the toy. The
+  Pi's log (`journalctl -u tstream-add`) has a line for each stream as it ends
 
 This needs a file that can be read before it is complete: MKV, WebM, TS
 (`.ts`, `.m2ts`), fragmented MP4, or an MP4 with its index at the front

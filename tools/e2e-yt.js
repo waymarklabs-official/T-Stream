@@ -39,6 +39,7 @@ function installWatch() {
   window.__wrong = 0;
   window.__states = [];
   window.__avail = [];
+  window.__stops = []; // when the sound stopped by itself (ran out: a live stream cut off on the way)
   const iv = setInterval(() => {
     const p = window.TStreamApp && window.TStreamApp.player; // (the page's script may not have run yet)
     if (!p || p.__watched) {
@@ -53,6 +54,8 @@ function installWatch() {
     // the sound starting again (start, after each wait at the edge)
     p.audio.addEventListener('play', () => { resumedAt = performance.now(); });
     p.audio.addEventListener('playing', () => { resumedAt = performance.now(); });
+    p.audio.addEventListener('waiting', () => window.__stops.push(performance.now()));
+    p.audio.addEventListener('ended', () => window.__stops.push(performance.now()));
     const orig = p.onFrame.bind(p);
     p.onFrame = function (h) {
       const draw = h.draw;
@@ -78,7 +81,7 @@ function installWatch() {
         if (n !== expect) window.__wrong++;
         const now = performance.now(), paused = p.audio.paused;
         window.__rec.push({ ts: h.ts, n, expect, audio: (p.audio.currentTime + p.audioBase) * 1e6, paused,
-          sinceResume: now - resumedAt });
+          sinceResume: now - resumedAt, at: now });
       };
       orig(h);
     };
@@ -120,11 +123,13 @@ async function followPlayback(toy, label, backend, ended, live, from) {
   check(label + ': decoded with ' + backend, first.backend === backend, first.backend);
   await toy.waitForFunction(ended, null, { timeout: 120000, polling: 250 });
   const r = await toy.evaluate(() => ({ rec: window.__rec.splice(0), wrong: window.__wrong, states: window.__states.splice(0),
-    avail: window.__avail.splice(0) }));
+    avail: window.__avail.splice(0), stops: window.__stops.splice(0) }));
   // as in tools/e2e.js: steady playback strictly; the audio clock's start-up
-  // right after the sound resumes (after each wait at the edge) more loosely
-  const steady = r.rec.filter((x) => !x.paused && x.sinceResume > 300);
-  const startup = r.rec.filter((x) => !x.paused && x.sinceResume <= 300);
+  // right after the sound resumes (after each wait at the edge) more loosely,
+  // and so its last moment as it runs out (its clock stops before it says so)
+  const loose = (x) => x.sinceResume <= 300 || r.stops.some((s) => s >= x.at && s - x.at < 300);
+  const steady = r.rec.filter((x) => !x.paused && !loose(x));
+  const startup = r.rec.filter((x) => !x.paused && loose(x));
   const sync = summarize(steady.map((x) => (x.audio - x.ts) / 1000));
   const sync0 = summarize(startup.map((x) => (x.audio - x.ts) / 1000));
   const edges = r.states.filter((s) => s.edge).length;
@@ -133,13 +138,13 @@ async function followPlayback(toy, label, backend, ended, live, from) {
     r.wrong === 0 && r.rec.length > (SECONDS - (from || 0)) * 30 * 0.8 && lastTs > SECONDS - 0.5, r.wrong + ' wrong');
   const syncOk = sync.min > -15 && sync.max < 80 && sync0.min > -60 && sync0.max < 80;
   check(label + ': picture in sync with the sound ' + JSON.stringify(sync), sync.min > -15 && sync.max < 80);
-  check(label + ': and in the first 0.3 s after each resume ' + JSON.stringify(sync0),
+  check(label + ': and in the 0.3 s after each resume (or before the sound ran out) ' + JSON.stringify(sync0),
     sync0.n > 0 && sync0.min > -60 && sync0.max < 80);
   if (!syncOk || process.env.E2E_DEBUG) {
     const out = [];
     r.rec.forEach((x, i) => {
       const d = (x.audio - x.ts) / 1000;
-      if (!x.paused && (d < (x.sinceResume > 300 ? -15 : -60) || d > 80)) {
+      if (!x.paused && (d < (loose(x) ? -60 : -15) || d > 80)) {
         out.push({ i, ts: +(x.ts / 1e6).toFixed(3), d: +d.toFixed(1),
           around: r.rec.slice(Math.max(0, i - 3), i + 2).map((y) => [+(y.ts / 1e6).toFixed(3), +((y.audio - y.ts) / 1000).toFixed(1), y.paused ? 'P' : '']) });
       }
@@ -571,6 +576,38 @@ async function followPlayback(toy, label, backend, ended, live, from) {
     [...builds].join(' '));
   cam4.kill();
   await ctx8.close();
+
+  // (the toy played the first few seconds, the sound that was there when it asked, then waited forever)
+  console.log('the live sound cut off on its way to the toy: a new stream from where the sound got to');
+  const fault = path.join(root, 'live-fault'); // (add/ytplay.py live_fault)
+  fs.writeFileSync(fault, 'end=1');
+  const cam5 = recordTo('cam5.mkv');
+  const on5 = await toy7.waitForFunction(() => {
+    const p = window.TStreamApp.player;
+    return p && p.state === 'playing' && /source {3}cam5\.mkv/.test(document.getElementById('debugtext').textContent);
+  }, null, { timeout: 30000, polling: 100 }).then(() => true, () => false);
+  const from5 = await toy7.evaluate(() => {
+    window.__rec = [];
+    window.__wrong = 0;
+    return window.TStreamApp.player.currentTime;
+  });
+  const restarted = (why, n) => toy7.waitForFunction(([w, k]) => {
+    const s = window.TStreamApp.player.stats();
+    return s.liveRestarts > k && new RegExp(w).test(s.liveWhy) &&
+      { n: s.liveRestarts, why: s.liveWhy, t: window.TStreamApp.player.currentTime };
+  }, [why, n], { timeout: 20000, polling: 100 }).then((h) => h.jsonValue(), () => null);
+  const ended5 = await restarted('ended early', 0);
+  fs.writeFileSync(fault, 'stall=1');
+  const stalled5 = ended5 && await restarted('no sound came', ended5.n);
+  fs.unlinkSync(fault);
+  const dbg5 = await toy7.textContent('#debugtext');
+  check('... its stream ending early (at ' + (ended5 ? ended5.t.toFixed(1) : '-') + ' s): a new one at once',
+    on5 && !!ended5 && /restart  the live sound started again/.test(dbg5) && /streams  \d+ started/.test(dbg5),
+    JSON.stringify(ended5));
+  check('... its stream sending nothing more (at ' + (stalled5 ? stalled5.t.toFixed(1) : '-') + ' s): a new one ' +
+    'after 3 s', !!stalled5, dbg5);
+  await followPlayback(toy7, 'live sound cut off, cam5.mkv', 'webcodecs', ended, true, from5 + 1);
+  cam5.kill();
   setWatch(false);
   await toy7.close();
   await toy5.close();

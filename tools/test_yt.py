@@ -660,6 +660,11 @@ def test_page(toy, root):
               any((x.get("recorded") or 0) > 10 and not x["writer_done"] for x in seen)
               and any((x.get("level") or {}).get("max", -99) > -20 for x in seen),
               [(x.get("recorded"), x.get("level")) for x in seen[::15]])
+        streams = toy.get("/yt/api/test")[1].get("streams") or {}
+        check("%s: counts the live sound it sent, for the debug box (the last stream: %s)" % (name, streams.get("last")),
+              streams.get("started") == 2 and not streams.get("open")
+              and (streams.get("last") or {}).get("how") == "all of the sound was sent"
+              and any(o["kb"] > 0 for x in seen for o in (x.get("streams") or {}).get("open", [])), streams)
 
     # a recording whose sound track has nothing in it, or whose sound stops: silence where it has none,
     # kept up with the picture (the sound is the toy's clock: without it the toy waited, then gave up),

@@ -48,7 +48,7 @@ caddy validate --config "$ROOT/Caddyfile" --adapter caddyfile >/dev/null 2>&1 ||
   caddy validate --config "$ROOT/Caddyfile" --adapter caddyfile; exit 1; }
 caddy run --config "$ROOT/Caddyfile" --adapter caddyfile > "$ROOT/caddy.log" 2>&1 &
 pids+=($!)
-FAKE_ROOT="$ROOT" TSTREAM_TEST_SETTLE=3 python3 -u "$REPO/add/addserver.py" --root "$ROOT" --port "$P_ADD" \
+FAKE_ROOT="$ROOT" TSTREAM_TEST_SETTLE=3 TSTREAM_TEST_LIVE_FAULT="$ROOT/live-fault" python3 -u "$REPO/add/addserver.py" --root "$ROOT" --port "$P_ADD" \
   --prep-dir "$REPO/prep" > "$ROOT/addserver.log" 2>&1 &
 pids+=($!)
 for _ in $(seq 1 50); do

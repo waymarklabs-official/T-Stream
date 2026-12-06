@@ -580,6 +580,18 @@
       out.push('         ' + t.filled.toFixed(0) + ' s of silence put in where its sound track had no sound' +
         (t.quiet ? ' (none now)' : ''));
     }
+    // the live sound the Pi has sent (to every screen): a stream still sending while this one's
+    // sound stands still ("loaded to" above) is held back somewhere on the way
+    var ss = t.streams;
+    if (ss && ss.started) {
+      var open = ss.open.map(function (o) { return o.kb + ' KB in ' + o.seconds.toFixed(0) + ' s'; });
+      out.push('streams  ' + ss.started + ' started, ' + (open.length ? open.length + ' sending now (' +
+        open.join(', ') + ')' : 'none sending now'));
+      if (ss.last) {
+        out.push('         the last to end: ' + ss.last.kb + ' KB in ' + ss.last.seconds.toFixed(0) + ' s, then ' +
+          ss.last.how);
+      }
+    }
     if (t.auto) out.push('         (started by the Pi when the file arrived)');
     return out;
   }
@@ -871,6 +883,9 @@
         (player && player.edgeWait ? ', waiting at the edge until ' + player.edgeNeed() + ' s ahead are ready' : '') +
         (player && player.edgeWaits ? '   (waited ' + player.edgeWaits + 'x)' : '') +
         (s.liveSkips ? '   (skipped forward ' + s.liveSkips + 'x to catch up)' : ''));
+    }
+    if (s && s.liveRestarts) {
+      lines.push('restart  the live sound started again ' + s.liveRestarts + 'x (the last time: ' + s.liveWhy + ')');
     }
     if (current && current.testStatus) lines = lines.concat(testLines(current.testStatus));
     $('debugtext').textContent = lines.join('\n');

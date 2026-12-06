@@ -66,6 +66,7 @@ VIDEO_EXTS = (".mp4", ".m4v", ".mov", ".mkv", ".webm", ".ts", ".m2ts", ".mts", "
               ".3gp", ".ogv", ".wmv")  # the testing page's choice when no file is named
 WRITING_SECONDS = float(os.environ.get("TSTREAM_TEST_SETTLE") or 10)  # a test file changed this recently is still being written
 QUIET_SECONDS = 2.0               # a recording's sound track this long without sound: silence instead, up to the picture
+LIVE_FAULT = os.environ.get("TSTREAM_TEST_LIVE_FAULT")  # tests only: a file, see live_fault
 
 
 class RWLock:
@@ -1089,6 +1090,17 @@ def still_written(path):
         return False
 
 
+def live_fault():
+    """Tests only, when TSTREAM_TEST_LIVE_FAULT names a file: "end=3" in it
+    ends every live sound stream after 3 s; "stall=3" makes it stop sending
+    then, for a while (as if something on the way to the toy held it back)."""
+    try:
+        with open(LIVE_FAULT) as f:
+            return re.match(r"^(end|stall)=([0-9.]+)$", f.read().strip())
+    except OSError:
+        return None
+
+
 def is_empty(path):
     """A test file with nothing in it yet: a recorder may hold its first
     seconds back (ffmpeg does, up to 10 s, while one of its streams has
@@ -1411,6 +1423,8 @@ class TestBuild(Build):
         self.filled = 0.0      # seconds of silence put in where its sound track had no sound
         self.quiet = False     # ... and it has none now: how far the recording has got is not known
         self.wait_reason = ""  # why a file still being written can't play yet
+        self.streams = {"now": [], "started": 0, "last": None}  # the live sound sent to players (see _counted)
+        self.slock = threading.Lock()
 
     def status(self):
         s = Build.status(self)
@@ -1426,7 +1440,7 @@ class TestBuild(Build):
         s.update(file=self.file, sound=os.path.basename(self.sound_path) if self.sound_path else None,
                  writing=self.writing, size=size, live=bool(self.live_path) and not self.live_done,
                  recorded=recorded, level=self.level, auto=self.auto, nosound=self.nosound,
-                 filled=round(self.filled, 1), quiet=self.quiet,
+                 filled=round(self.filled, 1), quiet=self.quiet, streams=self._stream_status(),
                  stamp=self.stamp, wait=self.wait_reason if self.state == "waiting" else "",
                  channel=self.channel, thumb=self.thumb_url, source=self.source,
                  duration=max(self.duration or 0, tr["duration"] if tr and self.writing else 0) or self.duration,
@@ -1695,7 +1709,49 @@ class TestBuild(Build):
         """The live sound as it is encoded, from place k (0: the start; see
         live_at): all there is, then the rest as it comes, until the encoder
         has finished (or this test was replaced)."""
-        return self.live.chunks(k, lambda: self.live_done or self.cancelled)
+        return self._counted(k, self.live.chunks(k, lambda: self.live_done or self.cancelled))
+
+    def _counted(self, k, chunks):
+        """chunks as they are sent, counted for the debug box (status
+        "streams") and logged as the stream ends: how much a player got, and
+        how its stream ended (a player whose sound stops while its stream is
+        still sending: something on the way holds it back)."""
+        me = {"from": round(self.live.cuts[k][0], 1), "t0": time.time(), "kb": 0.0}
+        how = None
+        with self.slock:
+            self.streams["started"] += 1
+            self.streams["now"].append(me)
+        try:
+            for b in chunks:
+                fault = live_fault() if LIVE_FAULT else None
+                if fault and time.time() - me["t0"] > float(fault.group(2)):
+                    if fault.group(1) == "stall":  # (for a while: it can't tell when the player goes away)
+                        time.sleep(8)
+                    how = "TSTREAM_TEST_LIVE_FAULT ended it"
+                    break
+                yield b
+                me["kb"] += len(b) / 1000.0
+        except GeneratorExit:
+            how = "the player closed it (or something on the way to it did)"
+            raise
+        finally:
+            chunks.close()
+            if how is None:
+                how = "another test replaced this one" if self.cancelled else "all of the sound was sent"
+            took = time.time() - me["t0"]
+            with self.slock:
+                self.streams["now"].remove(me)
+                self.streams["last"] = {"from": me["from"], "seconds": round(took, 1), "kb": round(me["kb"]),
+                                        "how": how}
+            self.app.log("test: the live sound from %.1f s: %.0f KB in %.0f s, then %s" % (me["from"], me["kb"],
+                                                                                         took, how))
+
+    def _stream_status(self):
+        now = time.time()
+        with self.slock:
+            return {"open": [{"from": m["from"], "seconds": round(now - m["t0"], 1), "kb": round(m["kb"])}
+                             for m in self.streams["now"]],
+                    "started": self.streams["started"], "last": self.streams["last"]}
 
     def live_at(self, t):
         """Where a stream of the live sound can start for video time t."""
